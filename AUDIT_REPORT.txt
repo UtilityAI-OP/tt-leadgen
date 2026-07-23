@@ -1,0 +1,309 @@
+========================================================================
+TRACTOR TUESDAY — ACCEPTANCE AUDIT
+========================================================================
+Repo:  ~/Downloads/tractor-tuesday
+Stack: Python / FastAPI
+Git:   NO git repo (no history — what is on disk is what you are buying)
+Date:  2026-07-23
+
+Scope: Read-only audit before accepting delivery from contractor.
+       No code was modified.
+
+------------------------------------------------------------------------
+TASK 1 — FILE-BY-FILE MAP
+------------------------------------------------------------------------
+
+ENTRY POINT
+  main.py
+    CLI. Flags: --scan (default when run as .py), --dashboard, --inspect,
+    --dry-run, --clean. A frozen .exe with no flags defaults to the
+    dashboard (main.py:247).
+
+PIPELINE (fetch -> store -> valuate -> score)
+  pipeline.py          The shared heart. process_listing() (single record)
+                       and run_fetch_and_score() (loop). BOTH the CLI and
+                       the dashboard call these. This is the "one write
+                       path" the contractor refers to.
+  listing_provider.py  Thin switch between Bright Data and mock
+                       (USE_MOCK_LISTINGS env).
+  brightdata_client.py Real Bright Data client: trigger -> poll snapshot
+                       -> fetch -> normalize_record.
+  store.py             JSON file store (data/listings.json,
+                       data/alerts.json). Dedup by id, price history,
+                       alert flags.
+  parsing.py           Regex extraction of year/make/model/hours.
+  ironvalue_client.py  IN-HOUSE valuation model (NOT IronValue; see Task 3).
+  scoring.py           0-100 score, six weighted components.
+
+CONFIG
+  config.py  LIVE config: keyword, price band, city, category filters,
+             REFRESH_INTERVAL_MINUTES, TELEGRAM_SCORE_THRESHOLD.
+  .env       Secrets + SCAN_INTERVAL_HOURS=3 / SCORE_THRESHOLD=70 /
+             SEARCH_RADIUS=500 which are DEAD (nothing reads them — see
+             Task 4 cost).
+  paths.py   PyInstaller-safe path resolution.
+
+EXTERNAL SERVICES
+  Bright Data  brightdata_client.py     REAL, wired.
+  Telegram     telegram_client.py       REAL, wired (live token in .env).
+  IronValue    ironvalue_client.py      NOT wired — in-house substitute.
+  OpenAI       openai_client.py         0 bytes. Actual drafter is
+                                        MockOpenAI in main.py:22. The
+                                        dashboard generates NO drafts; it
+                                        only shows draft_at_alert if a CLI
+                                        scan already wrote one.
+  Odoo         odoo_client.py           MOCK only; _push_real() is a TODO
+                                        stub (odoo_client.py:67).
+
+HALF-FINISHED / STUBBED / DEAD
+  - openai_client.py, __init__.py                 empty (0 bytes)
+  - odoo_client._push_real()                      stub with TODO
+  - MockOpenAI / MockTelegram in main.py          CLI uses mock console
+                                                  Telegram AND the real
+                                                  TelegramClient inside
+                                                  process_listing — two
+                                                  Telegram paths coexist.
+  - test_fetch.py, test_scoring.py, test_store.py,
+    tmp_brightdata_test.py, live_check.py,
+    run_real_fetch.py, brightdata_test_output.json  dev scratch, no
+                                                  assertions.
+  - brightdata_client.trigger()/trigger_sync()    unused; fetch_listings
+                                                  uses the async path.
+  - dashboard _refresh_worker sets status
+    "success" while the periodic worker uses
+    "idle" (dashboard.py:199 vs :162)             two status vocabularies
+                                                  for the same states.
+
+
+------------------------------------------------------------------------
+TASK 2 — CLAIM VERIFICATION
+------------------------------------------------------------------------
+
+1. NO asking_price * 1.2 FALLBACK ............................ CONFIRMED
+   pipeline.py:47-58: brand found -> valuer.valuate(...); else
+   valuation = None. scoring.py:87-89 handles None as
+   "Valuation unavailable — neutral scoring applied", score += 9.
+   The only occurrence of 1.2 in the repo is a COMMENT (main.py:176)
+   describing the old bug. Grep confirms no live "* 1.2". Clean.
+
+2. WORD-BOUNDARY BRAND MATCHING ........... CONFIRMED (display caveat)
+   parsing.py:69 uses re.search(r'\b'+re.escape(keyword)+r'\b', text) —
+   "affordable" cannot match "ford". parsing.py:30,71:
+   AMBIGUOUS_KEYWORDS = {"same","ford"} are skipped unless a year OR
+   hours was parsed. Correct.
+   CAVEAT: the dashboard's JS detectBrand() (dashboard.py:882) still uses
+   substring matching (t.includes(brand)) against a DIFFERENT, wrong
+   brand list (Long, Farmall, Allis-Chalmers — none of which the backend
+   knows). This only drives the row color bar and drawer label, NOT
+   valuation/scoring, so it is cosmetic — but the UI brand can disagree
+   with the brand used to value the machine. Nice-to-have fix.
+
+3. BRAND TIER x AGE x HOURS MODEL ............. CONFIRMED (count nuance)
+   ironvalue_client.py: 16 explicitly-named brands + 1 default bucket
+   (DEFAULT_BASE_VALUE), i.e. "17" if you count the fallback.
+   Age: 0.94 ** age_years ~= 6%/yr, floored max(0.20, ...) (:42).
+   Hours: 5 bands (:48-58). Matches spec.
+
+4. CONFIDENCE-WEIGHTED SCORING .............................. CONFIRMED
+   ironvalue_client.py:67 sets approx = (year is None or hours == 0).
+   scoring.py:70-71: if is_approx: gap_score *= 0.6. An estimate-based
+   valuation's gap contribution is cut 40%. Correct.
+
+5. CLI AND DASHBOARD SHARE ONE WRITE PATH ..................... PARTIAL
+   Schema/logic level: YES. Both go through process_listing ->
+   Store.save_listing (pipeline.py docstring documents the old bug).
+   BUT "must not be able to overwrite each other's records" is NOT
+   guaranteed. They are SEPARATE OS PROCESSES (CLI vs. dashboard server),
+   and Store does a NON-ATOMIC read-modify-write of listings.json
+   (store.py:22-30: open("w") then json.dump) with NO file lock. The
+   dashboard's refresh_lock is a THREAD lock — useless across processes.
+   Run a CLI scan while the dashboard's refresh fires and they race on
+   the file: one can clobber the other's writes, or a reader can catch a
+   half-written file and 500. Same logical writer, but no cross-process
+   mutual exclusion and no atomic write.
+
+6. DASHBOARD SORTS HIGHEST-SCORE-FIRST BY DEFAULT ........... CONFIRMED
+   dashboard.py:992: filtered.sort((a,b) => (b.score||0)-(a.score||0)),
+   applied on every render, no toggle. Default and only order.
+
+7. PHOTO LIGHTBOX OPENS (handler AND function) ............. CONFIRMED
+   Handler: dashboard.py:1069 thumbnail onclick="openImageLightbox(...)".
+   Function: openImageLightbox() :1116, closeImageLightbox() :1122,
+   overlay click-to-close :861, Escape :1127. Both ends wired; it opens.
+   (Only renders if image_url exists.)
+
+8. PAUSE INTERRUPTS A MID-RUN FETCH .......................... PARTIAL
+   run_fetch_and_score checks stop_check() BEFORE EACH LISTING in the
+   processing loop (pipeline.py:104); the dashboard passes
+   stop_check=lambda: pause_event.is_set() or refresh_event.is_set()
+   (dashboard.py:127). So pausing halts the per-listing loop of an
+   in-flight cycle — better than the old "only next scheduled run".
+   HOWEVER, the expensive part — provider.fetch_listings()
+   (brightdata_client.py:174: trigger + poll_status up to 600 SECONDS) —
+   is a single blocking call that runs to completion BEFORE the loop
+   starts. stop_check is never consulted during it. Hit Pause while it is
+   polling Bright Data and nothing stops for up to 10 minutes. The long
+   pole is not interruptible. Claim is half-true.
+
+
+------------------------------------------------------------------------
+TASK 3 — IRONVALUE
+------------------------------------------------------------------------
+
+WHERE IT LIVES / STATE
+  ironvalue_client.py. It is NOT a stub and NOT an interface — it is a
+  fully-working IN-HOUSE HEURISTIC (base_value x age_factor x
+  hours_factor) under the IronValue name. No HTTP call, no client for a
+  real service. IRONVALUE_API_KEY in .env is EMPTY and read by nothing.
+
+THE SEAM
+  Clean and single. Every caller — pipeline.py:52, main.py:194 (dry-run)
+  — calls IronValueClient().valuate(make, model, hours, year) and
+  consumes a dict. Replacing the body of valuate() is the only edit site.
+  The docstring's claim of "one place" is accurate.
+
+HAS THE IN-HOUSE MODEL LEAKED INTO SCORING? — YES, TWO WAYS
+  1. "approx" is an in-house artifact. scoring.py:52,70 down-weights the
+     gap by 0.6 when valuation["approx"] is set, and approx is defined
+     purely by OUR missing-data heuristic (ironvalue_client.py:67). A
+     real IronValue API will not return an approx flag. Swap it in
+     without synthesizing approx and the entire confidence-weighting
+     feature (claim #4) silently becomes a no-op — every valuation reads
+     as "exact".
+  2. Brand knowledge is duplicated, not delegated. scoring.py:BRAND_TIERS
+     and ironvalue_client.py:BASE_VALUES are TWO separate hand-maintained
+     brand tables. Scoring re-derives the brand itself via
+     parse_tractor_data (scoring.py:124) rather than reading it off the
+     valuation. "Brand tier" points (15 pts) come from scoring's own
+     table regardless of what IronValue says the machine is worth.
+
+WHAT THE SWAP TAKES (concretely)
+  - Implement valuate() to call the IronValue API, map its response ->
+    {"value": float, "approx": bool, ...}.
+  - Decide the approx contract — derive a confidence proxy from the API
+    response or accept that confidence-weighting dies.
+  - Add error handling that does not exist today (see below).
+
+WHAT WOULD BREAK
+  - valuate() has NO try/except and NO timeout. A network error or
+    rate-limit throws straight up. In the dashboard it is caught by the
+    refresh worker (dashboard.py:150) — the whole refresh fails. In the
+    CLI, run_scan has no guard around process_listing, so ONE API hiccup
+    crashes the entire scan mid-run.
+  - The approx weighting (claim #4), as noted.
+  - Nothing else — the return-shape contract is otherwise well isolated.
+
+  (Not implemented, per instruction.)
+
+
+------------------------------------------------------------------------
+TASK 4 — RISK REPORT
+------------------------------------------------------------------------
+
+[CRITICAL] SECRETS — LIVE CREDENTIALS SHIPPED IN THE DELIVERABLE
+  .env contains real, active credentials in plaintext:
+    - BRIGHT_DATA_API_KEY   (live — EXPOSED, value intentionally omitted)
+    - BRIGHT_DATA_DATASET_ID
+    - TELEGRAM_BOT_TOKEN     (live — EXPOSED, value intentionally omitted)
+    - TELEGRAM_CHAT_ID       (EXPOSED)
+  No git history (so they were not committed), but they sit in plaintext
+  in the folder you were handed, and there is no .gitignore — the instant
+  this enters any repo they are exposed. The Bright Data key bills to an
+  account; the Telegram token lets anyone send/receive as your bot.
+  ACTION: treat both as compromised and ROTATE THEM NOW, before this
+  leaves your machine. Going forward .env must be gitignored and keys
+  injected as environment variables, not shipped in-file.
+  (The data dumps data/brightdata_snapshot_raw.json (5 MB) etc. do NOT
+  contain the keys — verified — but they are scraped listing data you
+  probably do not want shipped either.)
+
+[HIGH] COST — REFRESH INTERVAL IS 10 MINUTES (what you said it must NOT be)
+  config.py:24: REFRESH_INTERVAL_MINUTES = 10. The dashboard starts this
+  AUTOMATICALLY on startup (dashboard.py:1277); each cycle fetches up to
+  MAX_LISTINGS = 100 records -> ~144 fetches/day.
+  TO CHANGE: edit that one line in config.py.
+  TRAPS: (a) .env's SCAN_INTERVAL_HOURS=3 looks like the knob but is DEAD
+  — nothing reads it; the real value is in config.py. (b) Recommend
+  hourly or slower.
+
+[HIGH] ERROR HANDLING — CLI dies loudly, dashboard fails quietly-forever
+  - Returns nothing: fetch_listings -> [] -> loop no-ops -> clean finish.
+    Fine.
+  - Malformed records: normalize_record (brightdata_client.py:13) is
+    defensive (.get with defaults), handles {"data": ...} wrapper, and
+    fetch_snapshot falls back to NDJSON line parsing. Reasonably robust.
+  - Rate-limit / network error: poll_status/fetch_snapshot call
+    raise_for_status(), so a 429/5xx THROWS. In the dashboard periodic
+    worker it is caught (dashboard.py:150) -> sets a status string and
+    RETRIES AGAIN IN 10 MIN, INDEFINITELY — a persistent rate-limit
+    becomes a silent 10-minute loop of failures shown only as small
+    status text. In the CLI run_scan there is NO try/except around the
+    fetch -> full traceback, scan aborts. Not silent, but not graceful.
+  - poll_status treats any non-200/404 as retryable and 404 as
+    "not ready" up to 600s — reasonable, but a stuck snapshot burns
+    10 min before TimeoutError.
+
+[CRITICAL] TESTS — EFFECTIVELY NONE
+  test_scoring.py, test_store.py, test_fetch.py are PRINT SCRIPTS with
+  ZERO assertions, not runnable as pass/fail. Worse, test_store.py WRITES
+  into the real data/ store (creates tractor123, fires a mock alert) —
+  running it pollutes production data. NONE of the eight fixed claims has
+  a regression test: no test for the *1.2 removal, word-boundary /
+  affordable / ambiguous-brand logic, approx down-weighting, price-band
+  filter, or pause interruption. All eight fixes are being accepted on
+  inspection alone.
+
+
+------------------------------------------------------------------------
+WHAT MUST BE FIXED BEFORE GO-LIVE (BLOCKING)
+------------------------------------------------------------------------
+  1. ROTATE the Bright Data key and Telegram bot token NOW, and gitignore
+     .env. Live secrets in the deliverable. (Task 4)
+  2. CHANGE REFRESH_INTERVAL_MINUTES off 10 (config.py:24) and
+     delete/repoint the misleading dead SCAN_INTERVAL_HOURS in .env.
+     (Task 4)
+  3. WRAP provider.fetch_listings() / process_listing in error handling
+     in the CLI run_scan, and add a timeout + try/except in valuate()
+     before any real IronValue swap — otherwise one API hiccup kills a
+     scan. (Task 3, 4)
+  4. SERIALIZE FILE WRITES — atomic write (temp file + os.replace) plus a
+     cross-process lock (or enforce "never run CLI scan and dashboard
+     concurrently"). Claim #5 is not truly met. (Task 2.5)
+  5. DECIDE THE approx / CONFIDENCE CONTRACT so swapping in real
+     IronValue does not silently disable confidence-weighting. (Task 3)
+  6. ADD REAL REGRESSION TESTS (pytest, assertions, temp data dir) for at
+     least: affordable != Ford, ambiguous-brand gating, no-brand -> None
+     -> neutral score, approx 0.6 weighting, price-band filter. Stop the
+     test scripts from writing to real data/. (Task 4)
+
+------------------------------------------------------------------------
+NICE TO HAVE (NOT BLOCKING)
+------------------------------------------------------------------------
+  - Be honest that Pause cannot interrupt the Bright Data poll (up to
+    10 min lag); thread stop_check into poll_status for true
+    interruption. (Task 2.8)
+  - Fix the dashboard's detectBrand() substring matching + wrong brand
+    list so the UI brand matches the scored brand. (Task 2.2)
+  - Remove dead files: openai_client.py (empty), tmp_brightdata_test.py,
+    live_check.py, unused trigger_sync; reconcile the two Telegram paths
+    in main.py.
+  - Odoo _push_real() is a stub — fine while mocked, but know that
+    "pushes to Odoo CRM" is currently a JSON file, not Odoo.
+  - OpenAI drafting is a mock template generator, and the dashboard never
+    generates drafts — it only displays ones a prior CLI scan wrote. If
+    dashboard-only operation is the plan, drafts will not appear.
+
+------------------------------------------------------------------------
+BOTTOM LINE
+------------------------------------------------------------------------
+  The eight claimed fixes are largely real — 5 clean CONFIRMED, 3 PARTIAL
+  where the contractor is rounding up (write-path locking, pause
+  interruption, brand-count nuance). The valuation logic and the
+  IronValue seam are genuinely well-isolated and better than typical.
+  The real problems are not the fixes — they are the SHIPPED LIVE
+  SECRETS, the 10-MINUTE INTERVAL, the CRASH-ON-API-ERROR in the CLI
+  path, and the TOTAL ABSENCE OF TESTS. Do not accept until blocking
+  items 1-3 are done at minimum.
+
+  No code was modified during this audit.
+========================================================================
