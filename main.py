@@ -8,12 +8,12 @@ from typing import Dict, List, Optional
 
 from listing_provider import ListingProvider
 from store import Store
-from scoring import compute_score
+from scoring import compute_score, has_recent_price_drop
 from parsing import parse_tractor_data
 from ironvalue_client import IronValueClient
 from telegram_client import TelegramClient
-from pipeline import process_listing
-from config import SEARCH_KEYWORD, MAX_LISTINGS, SEARCH_CITY, MIN_PRICE, MAX_PRICE, build_search_filters, in_price_band, matches_category
+from pipeline import process_listing, record_absences, age_out_stale
+from config import SEARCH_KEYWORD, MAX_LISTINGS, SEARCH_CITY, MIN_PRICE, MAX_PRICE, SCORE_THRESHOLD, STALE_AFTER_DAYS, build_search_filters, in_price_band, matches_category
 
 # ============================================================
 # MOCK SERVICES — replace these with real API calls later
@@ -42,11 +42,17 @@ class MockOpenAI:
                 f"Interested in your {title} at ${price:,.0f}. We consign tractors at 5% — we handle everything, you get the check. Want to discuss?",
             ]
         draft = random.choice(templates)
-        
-        # Add score reasons if they mention price drop
-        if any("drop" in r.lower() for r in reasons):
+
+        # Only claim a price drop when the listing's price ACTUALLY dropped.
+        # This used to test `any("drop" in r.lower() for r in reasons)`,
+        # which matched the routine reason string "No price history for
+        # age/drop analysis" — so listings with no price history at all
+        # were told "I noticed the price recently dropped". That is a
+        # false claim in a message to a real seller. Never infer a factual
+        # claim about a listing from the prose of a score reason.
+        if has_recent_price_drop(listing):
             draft += " I noticed the price recently dropped — that usually means you're motivated to sell, and I can help."
-        
+
         return draft
 
 def print_alert(listing: Dict, score: int, reasons: List[str], draft: str, valuation: Dict) -> None:
@@ -87,7 +93,6 @@ def run_scan():
         print("   ⚠️ TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set in .env — Telegram alerts will be skipped.")
 
     # Configuration (from PRD)
-    THRESHOLD = 70  # env‑configurable later
 
     # 1. Fetch listings
     print(f"📥 Fetching up to {MAX_LISTINGS} listings in {SEARCH_CITY} (price band applied after fetch: ${MIN_PRICE:,.0f}-${MAX_PRICE:,.0f})...")
@@ -102,6 +107,17 @@ def run_scan():
     print(f"✅ Fetched {len(raw_listings)} listings.")
     record_count = len(raw_listings)
     print(f"📊 BRIGHT DATA RECORDS: {record_count} listings fetched (${record_count * 0.0025:.2f} estimated cost)")
+
+    # Absence accounting must use the PRE-filter fetch: a listing repriced
+    # out of the band or retagged into an excluded category is still
+    # present, and must never read as a delisting. Runs before the list is
+    # narrowed below. This only increments a staleness counter — it does
+    # not deactivate anything (see config.STALE_AFTER_DAYS).
+    absent = record_absences(store, raw_listings)
+    aged = age_out_stale(store)
+    print(f"   🕒 {absent} known listings absent from this fetch (staleness only, not deactivated).")
+    if aged:
+        print(f"   📉 {aged} listings aged out after {STALE_AFTER_DAYS} days unseen.")
 
     raw_listings = [
         raw for raw in raw_listings
@@ -131,10 +147,11 @@ def run_scan():
         print(f"   ✅ Score: {score}/100")
         
         # 6. Check if alert is needed
-        if score >= THRESHOLD and not store.is_alerted(listing_id):
-            
+        if score >= SCORE_THRESHOLD:
+            draft = listing.get("draft_at_alert")
+
             if not store.is_alerted(listing_id):
-                
+
                 print("   🔔 Threshold met! Generating draft...")
                 # 7. Generate draft
                 draft = drafter.generate_draft(listing, score, reasons, valuation)
@@ -143,26 +160,39 @@ def run_scan():
                 print_alert(listing, score, reasons, draft, valuation)
                 # 9. Record alert
                 store.mark_alerted(listing_id, score, draft)
-                odoo.push_lead(listing, score, draft, outreach_status="contacted")
                 new_alert_count += 1
             else:
                 # Check if this is a price drop follow‑up
-                price_history = listing.get("price_history", [])
-                has_drop = False
-                if len(price_history) > 1:
-                    # Check latest change
-                    latest = price_history[-1]
-                    if latest.get("old_price") is not None and latest["new_price"] < latest["old_price"]:
-                        has_drop = True
-                if has_drop and not store.is_followup_alerted(listing_id):
+                if has_recent_price_drop(listing) and not store.is_followup_alerted(listing_id):
                     print("   📉 Price drop detected — sending follow‑up alert!")
                     draft = f"FOLLOW‑UP: Price dropped! {drafter.generate_draft(listing, score, reasons, valuation)}"
                     print_alert(listing, score, reasons, draft, valuation)
                     store.mark_followup_alerted(listing_id)
                 else:
                     print("   ⏳ Already alerted — skipping.")
+
+            # 10. CRM push — deliberately NOT gated on the alert flag.
+            # alerted_at and crm_pushed_at track two different things, so
+            # a push that failed on an earlier scan retries here without
+            # re-alerting a seller we have already contacted. Only a real
+            # Odoo record id (not the JSON-export fallback) sets the flag.
+            # Legacy imported records are stamped crm_push_suppressed so
+            # they cannot retroactively create CRM opportunities. The
+            # alerted flag alone would not stop this: alerting and the CRM
+            # push are deliberately independent, so suppression needs its
+            # own stamp.
+            if listing.get("crm_push_suppressed"):
+                print(f"   🚫 CRM push suppressed ({listing['crm_push_suppressed']}).")
+            elif not store.is_crm_pushed(listing_id):
+                if draft is None:
+                    draft = drafter.generate_draft(listing, score, reasons, valuation)
+                crm_record_id = odoo.push_lead(
+                    listing, score, draft, outreach_status="contacted"
+                )
+                if crm_record_id:
+                    store.mark_crm_pushed(listing_id, crm_record_id)
         else:
-            print(f"   ⏸️ Score {score} below threshold {THRESHOLD} — no alert.")
+            print(f"   ⏸️ Score {score} below threshold {SCORE_THRESHOLD} — no alert.")
       except Exception as e:
         # Never let one bad record abort the whole scan.
         print(f"   ⚠️ Skipping listing {raw.get('id')} after error: {e}")

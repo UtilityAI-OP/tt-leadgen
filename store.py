@@ -78,6 +78,13 @@ class Store:
             "image_url": raw_listing.get("image_url", ""),
             "posted_time": raw_listing.get("posted_time", datetime.now().isoformat()),
             "category": raw_listing.get("category"),
+            # Carried through from Bright Data. is_sold is the authoritative
+            # delisting signal; the rest were previously discarded.
+            "is_sold": raw_listing.get("is_sold"),
+            "condition": raw_listing.get("condition"),
+            "brand": raw_listing.get("brand"),
+            "currency": raw_listing.get("currency"),
+            "source_timestamp": raw_listing.get("source_timestamp"),
             "last_seen": datetime.now().isoformat(),
             "first_seen": None,
             "price_history": [],
@@ -127,6 +134,13 @@ class Store:
                     existing["description"] = normalized["description"]
                     existing["category"] = normalized["category"]
                     existing["price"] = normalized["price"]
+                    # A sold listing normally keeps the same price, so it
+                    # arrives down THIS branch. Refreshing is_sold here is
+                    # what makes sale detection work at all.
+                    for k in ("is_sold", "condition", "brand", "currency",
+                              "source_timestamp"):
+                        if normalized.get(k) is not None:
+                            existing[k] = normalized[k]
                     self._write_listings(listings)
                     return False
             else:
@@ -178,6 +192,13 @@ class Store:
             return 0
 
     def mark_alerted(self, listing_id: str, score: int, draft: str) -> None:
+        """Record that we alerted a human about this listing.
+
+        This is deliberately independent of the CRM push (see
+        mark_crm_pushed). One flag must not gate the other: a failed Odoo
+        push should be retried on the next scan *without* re-sending an
+        alert to a seller we have already pinged.
+        """
         with self._lock():
             listings = self._read_listings()
             idx = self._find_index(listings, listing_id)
@@ -186,7 +207,10 @@ class Store:
                 listings[idx]["alerted"] = True
                 listings[idx]["score_at_alert"] = score
                 listings[idx]["draft_at_alert"] = draft
-                listings[idx]["alert_timestamp"] = datetime.now().isoformat()
+                listings[idx]["alerted_at"] = datetime.now().isoformat()
+                # Legacy key, kept so records written by older versions and
+                # anything still reading it stay consistent.
+                listings[idx]["alert_timestamp"] = listings[idx]["alerted_at"]
                 listing_url = listings[idx].get("url")
                 self._write_listings(listings)
 
@@ -215,6 +239,22 @@ class Store:
     def is_followup_alerted(self, listing_id: str) -> bool:
         listing = self.get_listing(listing_id)
         return bool(listing and listing.get("followup_alerted", False))
+
+    def mark_crm_pushed(self, listing_id: str, crm_record_id) -> None:
+        """Record a *successful* Odoo push. Called only on success, so a
+        failed push leaves crm_pushed_at unset and the next scan retries
+        it — without re-alerting (that's mark_alerted's separate flag)."""
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is not None:
+                listings[idx]["crm_pushed_at"] = datetime.now().isoformat()
+                listings[idx]["crm_record_id"] = crm_record_id
+                self._write_listings(listings)
+
+    def is_crm_pushed(self, listing_id: str) -> bool:
+        listing = self.get_listing(listing_id)
+        return bool(listing and listing.get("crm_pushed_at"))
 
     def is_telegram_alerted(self, listing_id: str) -> bool:
         listing = self.get_listing(listing_id)

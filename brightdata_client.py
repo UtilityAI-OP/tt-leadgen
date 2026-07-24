@@ -25,6 +25,19 @@ class BrightDataClient:
             "image_url": images[0] if images else "",
             "posted_time": raw.get("listing_date", ""),
             "category": category,
+            # Authoritative delisting signal. Bright Data returns this on
+            # every record and it used to be dropped here, which is why
+            # "is it gone?" was being inferred from absence instead of read
+            # directly. None means "not reported", which is NOT sold —
+            # only an explicit True deactivates a listing.
+            "is_sold": raw.get("is_sold"),
+            # Previously discarded for no reason; all useful downstream.
+            "condition": raw.get("condition"),
+            "brand": raw.get("brand"),
+            "currency": raw.get("currency"),
+            # Bright Data's own scrape time. Named distinctly so it can't be
+            # confused with our first_seen/last_seen bookkeeping.
+            "source_timestamp": raw.get("timestamp"),
         }
 
     def __init__(self):

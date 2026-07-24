@@ -16,12 +16,41 @@ from typing import Any, Optional
 SEARCH_KEYWORD = "tractor"
 MAX_LISTINGS = 100
 
-# Minimum score for a listing to be pushed to Telegram. Kept separate
-# from the higher-bar lead/draft-outreach threshold in main.py so you can
-# get a heads-up on Telegram for anything decent (65+) while the
-# auto-drafted outreach message still only fires on the strongest deals.
-TELEGRAM_SCORE_THRESHOLD = 65
+# THE alert threshold. One number gates every downstream action for a
+# listing: the Telegram heads-up, the drafted outreach message, and the
+# Odoo CRM push.
+#
+# There used to be two. main.py carried its own hardcoded THRESHOLD = 70
+# for the draft/CRM path while this constant (65) gated Telegram, and the
+# client briefing specified 65. The result was a silent 65-69 dead band:
+# listings good enough to alert on but never drafted or pushed to CRM.
+# Consolidated to a single constant at the briefed value.
+SCORE_THRESHOLD = 65
+
+# Deprecated alias — kept so any external caller importing the old name
+# keeps working. Prefer SCORE_THRESHOLD; it is no longer Telegram-only.
+TELEGRAM_SCORE_THRESHOLD = SCORE_THRESHOLD
 REFRESH_INTERVAL_MINUTES = 60
+
+# --- Listing lifecycle -----------------------------------------------
+# A listing is deactivated ONLY on an authoritative signal:
+#   * Bright Data reports is_sold=True, or
+#   * it has not been seen for STALE_AFTER_DAYS (time-based aging).
+#
+# absent_count is deliberately NOT a deactivation trigger. The fetch is a
+# capped discovery slice, not an enumeration of a stable result set, so
+# "missing from this scan" is dominated by sampling rather than delisting.
+# At the observed re-match rate a 3-miss rule would falsely mark ~79% of
+# live listings sold. absent_count is kept purely as a staleness signal
+# to surface in the dashboard.
+STALE_AFTER_DAYS = 60
+
+# Time-based aging stays OFF until geo-targeting is corrected. Today
+# SEARCH_CITY resolves to the wrong market, so listings are never
+# re-seen and the staleness clock would eventually deactivate live
+# inventory for the same reason miss-counting would. Flip to True once
+# scans actually cover the target market.
+ENABLE_STALE_AGING = False
 
 # Location: restrict discovery to Nebraska instead of "all" cities.
 SEARCH_CITY = "Nebraska"

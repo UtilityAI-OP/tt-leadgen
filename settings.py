@@ -59,5 +59,50 @@ ODOO_DB = get("ODOO_DB")
 ODOO_USERNAME = get("ODOO_USERNAME")
 ODOO_API_KEY = get("ODOO_API_KEY")
 
+
+def _int(name):
+    """Odoo record ids are per-database. Read them from env so moving
+    QA -> production is a config change, not a code edit."""
+    raw = get(name)
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def _int_list(name):
+    raw = get(name)
+    if raw is None:
+        return []
+    out = []
+    for part in str(raw).replace(";", ",").split(","):
+        part = part.strip()
+        if part:
+            try:
+                out.append(int(part))
+            except ValueError:
+                pass
+    return out
+
+
+# --- Odoo record ids (per-database; see .env.example for QA values) ---
+# Ownership: without these an opportunity is assigned to the service
+# account and to no sales team, which hides it behind the CRM's default
+# "My Pipeline" filter.
+ODOO_USER_ID = _int("ODOO_USER_ID")
+ODOO_TEAM_ID = _int("ODOO_TEAM_ID")
+# Attribution: makes "everything the tool sourced" a query rather than a
+# memory, which is what the commission trail depends on.
+ODOO_SOURCE_ID = _int("ODOO_SOURCE_ID")
+ODOO_MEDIUM_ID = _int("ODOO_MEDIUM_ID")
+ODOO_CAMPAIGN_ID = _int("ODOO_CAMPAIGN_ID")
+ODOO_TAG_IDS = _int_list("ODOO_TAG_IDS")
+# Optional: entry stage. Left unset until the client signs off on a
+# dedicated "Sourced — Unworked" stage; unset means Odoo picks the
+# lowest-sequence stage.
+ODOO_STAGE_ID = _int("ODOO_STAGE_ID")
+
 # HTTP timeout (seconds) applied to every outbound request.
 HTTP_TIMEOUT = float(get("HTTP_TIMEOUT", "30"))

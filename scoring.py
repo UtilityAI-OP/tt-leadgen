@@ -25,6 +25,37 @@ BRAND_TIERS = {
 }
 
 
+def _is_drop(entry) -> bool:
+    """True when a price_history entry records a genuine decrease."""
+    old = entry.get("old_price")
+    new = entry.get("new_price")
+    return old is not None and new is not None and new < old
+
+
+def has_any_price_drop(listing) -> bool:
+    """True if this listing's price has EVER dropped.
+
+    The first price_history entry is the initial sighting (old_price is
+    None), so only entries after it can represent a change.
+    """
+    history = listing.get("price_history") or []
+    return any(_is_drop(h) for h in history[1:])
+
+
+def has_recent_price_drop(listing) -> bool:
+    """True if the MOST RECENT price change was a decrease.
+
+    This is the one to use before telling a seller "I noticed your price
+    recently dropped" — never infer that from the text of a score reason.
+    The reason string "No price history for age/drop analysis" contains
+    the substring "drop", which is exactly how that false claim got sent.
+    """
+    history = listing.get("price_history") or []
+    if len(history) < 2:
+        return False
+    return _is_drop(history[-1])
+
+
 def compute_score(listing: Dict, valuation: Optional[Dict] = None) -> Tuple[int, List[str]]:
     """
     Compute score 0-100 and generate human-readable reasons.
@@ -91,7 +122,7 @@ def compute_score(listing: Dict, valuation: Optional[Dict] = None) -> Tuple[int,
     # 2. Price drop / motivated seller signal (15 points)
     price_history = listing.get("price_history", [])
     if len(price_history) > 1:
-        has_drop = any(h.get("old_price") is not None and h["new_price"] < h["old_price"] for h in price_history[1:])
+        has_drop = has_any_price_drop(listing)
         if has_drop:
             score += 15
             reasons.append("Price dropped — motivated seller signal")
