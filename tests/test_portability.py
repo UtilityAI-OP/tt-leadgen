@@ -66,6 +66,8 @@ ABSOLUTE_PATH_RE = re.compile(r"""["'](?:/Users/|/home/|[A-Za-z]:\\\\)""")
 def test_no_absolute_path_is_baked_into_any_source_file():
     findings = []
     for path in source_files():
+        if os.path.basename(path) == "test_portability.py":
+            continue      # this file spells out the patterns it forbids
         for number, line in enumerate(read(path).splitlines(), start=1):
             if ABSOLUTE_PATH_RE.search(line):
                 findings.append(f"{rel(path)}:{number}: {line.strip()[:80]}")
