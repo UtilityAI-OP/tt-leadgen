@@ -50,7 +50,6 @@ def require(*names: str) -> List[str]:
 # --- Convenience accessors (None when unset) ---
 BRIGHT_DATA_API_KEY = get("BRIGHT_DATA_API_KEY")
 BRIGHT_DATA_DATASET_ID = get("BRIGHT_DATA_DATASET_ID")
-IRONVALUE_API_KEY = get("IRONVALUE_API_KEY")
 OPENAI_API_KEY = get("OPENAI_API_KEY")
 TELEGRAM_BOT_TOKEN = get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = get("TELEGRAM_CHAT_ID")

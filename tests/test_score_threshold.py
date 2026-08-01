@@ -18,8 +18,10 @@ import pipeline
 from store import Store
 
 
-def test_single_threshold_is_the_briefed_value():
-    assert config.SCORE_THRESHOLD == 65, "client briefing specifies 65"
+def test_there_is_exactly_one_threshold():
+    assert config.SCORE_THRESHOLD == 58, (
+        "58 preserves the qualifying population under the 60/30/10 weights; "
+        "see config.SCORE_THRESHOLD for why it is provisional")
     # Deprecated alias must not drift away from the real constant.
     assert config.TELEGRAM_SCORE_THRESHOLD == config.SCORE_THRESHOLD
 
@@ -53,18 +55,53 @@ def test_scores_in_the_old_dead_band_now_reach_draft_and_push(tmp_path, score):
 
     assert score >= config.SCORE_THRESHOLD, "must clear the gate"
 
-    # The draft path runs and produces a real message.
-    draft = main.MockOpenAI().generate_draft(
-        listing, score, listing["score_reasons"], {"value": 20000.0}
+    # The draft path runs and produces a message. What is asserted here is
+    # that the band REACHES the drafter at all — the point of the test.
+    # The message's content is not asserted: with no OPENAI_API_KEY the
+    # drafter correctly returns the labelled template, and pinning
+    # specific wording here would make this test fail for reasons that
+    # have nothing to do with the threshold. Draft content is pinned in
+    # tests/test_drafting.py.
+    result = main.Drafter(logger=lambda *a, **k: None).draft(
+        listing, score, listing["score_reasons"]
     )
-    assert draft and "15,000" in draft
+    assert result.text and result.source in ("model", "template")
     # ...and it does not invent a price drop (see the drop-claim tests).
-    assert "price recently dropped" not in draft
+    assert "price recently dropped" not in result.text
 
     # The CRM push is gated on the same constant, and is not yet done.
     assert store.is_crm_pushed("band") is False
 
 
-@pytest.mark.parametrize("score", [0, 40, 64])
+@pytest.mark.parametrize("score", [0, 40, 57])
 def test_scores_below_the_threshold_are_still_excluded(score):
     assert score < config.SCORE_THRESHOLD
+
+
+# --- the threshold must not harden into folklore ---------------------
+
+def test_the_provisional_threshold_is_still_labelled_provisional():
+    """58 was calibrated against the 431 ARCHIVED listings — all sub-$25k,
+    none near the premium cap, collected under the broken geo-targeting.
+    That is not the market this system will scan: one live Grand Island
+    run surfaced $215k and $185k machines, which saturate the cap and
+    score the full 60.
+
+    So the number is a placeholder awaiting a clean in-market yield run.
+    This test fails if someone deletes the comment saying so, because a
+    threshold nobody remembers choosing is a threshold nobody re-examines.
+
+    To retire this test: re-calibrate against a real run, record its
+    run_id in config.py, and rewrite both the comment and this test to
+    say what it was calibrated on.
+    """
+    src = inspect.getsource(config)
+    assert "PROVISIONAL" in src, (
+        "config.SCORE_THRESHOLD lost its provisional warning. If the "
+        "threshold has genuinely been re-calibrated against live in-market "
+        "data, say so — name the run_id — and update this test."
+    )
+    assert "archived" in src.lower() and "cap" in src.lower(), (
+        "the warning must keep saying WHY the calibration is untrustworthy, "
+        "not merely that it is"
+    )

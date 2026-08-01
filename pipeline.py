@@ -11,19 +11,54 @@ from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
 
 from store import Store
+from crm_routing import handle_qualified_listing
 from scoring import compute_score
 from parsing import parse_tractor_data
-from ironvalue_client import IronValueClient
 from telegram_client import TelegramClient
 from exceptions import ScanAborted
-from config import (build_search_filters, in_price_band, matches_category,
+from config import (price_within, matches_category, active_score_threshold,
                     SCORE_THRESHOLD, STALE_AFTER_DAYS, ENABLE_STALE_AGING)
+from in_market import filter_to_market
+from equipment_category import tag_listing, is_enabled, summarize as summarize_categories
+from parsing import parse_tractor_data as _parse_for_year
+from search_config import load_config
+from contact_status import (is_actioned, current_state as current_contact_state,
+                            contacted_entry)
 
 
-def process_listing(raw: Dict, store: Store, valuer: IronValueClient, telegram: Optional[TelegramClient] = None) -> Optional[Tuple[Dict, bool]]:
+def _who_actioned(listing) -> str:
+    """Name the person who took this lead out of play, for the log.
+
+    An operator seeing 'suppressed' in scan output needs to know who and
+    when, or they will assume it is a bug and go looking for one.
+    """
+    entry = contacted_entry(listing) or (listing.get("contact_history") or [None])[-1]
+    if not entry:
+        return "an unrecorded actor"
+    return (f"{entry.get('display_name') or entry.get('username')} "
+            f"at {entry.get('at')} via {entry.get('source')}")
+
+
+
+def process_listing(
+    raw: Dict,
+    store: Store,
+    valuer=None,
+    telegram: Optional[TelegramClient] = None,
+    odoo=None,
+    drafter=None,
+    on_alert=None,
+    config=None,
+) -> Optional[Tuple[Dict, bool]]:
     """
     Save one raw listing to the store, and if it's new or its price
     changed, valuate + score it.
+
+    `odoo` and `drafter`, when supplied, route a listing that clears
+    SCORE_THRESHOLD through crm_routing.handle_qualified_listing — the
+    same function main.py's CLI scan uses. They default to None so the
+    many existing callers that only exercise scoring/lifecycle keep
+    working unchanged, but every real scan entry point passes them.
 
     Returns (listing, is_new_or_changed), or None if the raw record has
     no 'id'.
@@ -46,41 +81,57 @@ def process_listing(raw: Dict, store: Store, valuer: IronValueClient, telegram: 
         return store.get_listing(listing_id), False
 
     if is_new_or_changed:
+        # Facts parsed from the seller's own text. No estimated market
+        # value is computed or stored: the model that produced one was a
+        # hand-typed table presented under a third party's trademark, and
+        # it has been deleted rather than renamed. See scoring.py.
         text = listing.get("title", "") + " " + listing.get("description", "")
         parsed = parse_tractor_data(text)
-        make, model, hours, year = (
-            parsed.get("make"),
-            parsed.get("model"),
-            parsed.get("hours"),
-            parsed.get("year"),
+        store.update_parsed(listing_id, parsed)
+
+        score, reasons = compute_score(
+            listing,
+            price_min=getattr(config, "price_min", None),
+            price_max=getattr(config, "price_max", None),
         )
-
-        if make:
-            # `model` isn't used in IronValueClient's valuation math today
-            # (it's only carried through for display), so a make alone is
-            # enough for a real, brand/age/hours-based estimate — no need
-            # to wait on the fragile model regex too.
-            valuation = valuer.valuate(make, model or "Unknown", hours or 0, year)
-        else:
-            # No brand could be detected at all — be honest about it
-            # instead of fabricating a number. compute_score() treats a
-            # missing valuation as a neutral, lower-confidence signal
-            # rather than a fake "20% under market" deal.
-            valuation = None
-        store.update_valuation(listing_id, valuation)
-
-        score, reasons = compute_score(listing, valuation)
         store.update_score(listing_id, score, reasons)
 
         listing = store.get_listing(listing_id)  # re-fetch with updated fields
 
-        if (
-            telegram is not None
-            and score >= SCORE_THRESHOLD
-            and not store.is_telegram_alerted(listing_id)
-        ):
-            if telegram.send_listing_alert(listing, score):
-                store.mark_telegram_alerted(listing_id)
+        # SUPPRESSION GATE. A lead anyone has already acted on never
+        # re-enters the outreach path — not for the person who marked it,
+        # not for anyone else. Checked here, above BOTH the Telegram alert
+        # and the CRM routing, so there is one gate rather than one per
+        # downstream action. See contact_status.is_actioned.
+        #
+        # This is deliberately separate from the alerted/pushed flags:
+        # those track what the SYSTEM has done, and reset semantics
+        # differ. This tracks what a PERSON has done, and never resets.
+        # ONE threshold, read live so an admin's change takes effect on
+        # the next scan rather than at the next restart.
+        threshold = active_score_threshold()
+        if score >= threshold and is_actioned(listing):
+            print(f"   🔒 Listing {listing_id} is "
+                  f"{current_contact_state(listing)} — already worked by "
+                  f"{_who_actioned(listing)}. Not re-alerting or re-routing.")
+        elif score >= threshold:
+            if (
+                telegram is not None
+                and not store.is_telegram_alerted(listing_id)
+            ):
+                if telegram.send_listing_alert(listing, score):
+                    store.mark_telegram_alerted(listing_id)
+
+            # Same threshold, same routing, same CRM writes as the CLI
+            # scan. This branch is why a dashboard-triggered scan now
+            # reaches Odoo at all.
+            if odoo is not None or drafter is not None:
+                handle_qualified_listing(
+                    listing, score, reasons,
+                    store, odoo, drafter, on_alert=on_alert,
+                    entry_point="pipeline.process_listing",
+                )
+                listing = store.get_listing(listing_id)
 
     return listing, is_new_or_changed
 
@@ -137,39 +188,151 @@ def age_out_stale(store: Store, stale_after_days: int = None) -> int:
     return deactivated
 
 
+def matches_keywords(listing: Dict, keywords, excluded_keywords) -> bool:
+    """Apply the EXCLUSION list only. `keywords` is intentionally unused.
+
+    `keywords` drives provider-side discovery — every record in the batch
+    was already found by searching for one of them. Re-applying them
+    locally as a requirement discards genuine leads, because real tractor
+    listings are titled by make and model rather than the word "tractor".
+
+    Measured against snapshot sd_ms5crxb4u76uz4c0v (2026-07-28): requiring
+    "tractor" in the text dropped 13 of 19 in-market listings, including
+    every single one that cleared the price band — among them
+    "2012 John Deere 4940" at $50,000, "Case IH Magnum 340", and
+    "2014 Massey Ferguson 1840". Yield was zero.
+
+    Exclusions ARE enforced here, because the provider has no exclusion
+    mechanism at all — that is the half of the keyword rules it genuinely
+    cannot do. See tests/test_content_filters.py.
+
+    The `keywords` parameter is kept in the signature so the call site
+    reads honestly about what is configured, and so a future change that
+    needs it does not have to re-thread it.
+    """
+    text = ((listing.get("title") or "") + " " + (listing.get("description") or "")).lower()
+    for bad in excluded_keywords or []:
+        if bad.lower() in text:
+            return False
+    return True
+
+
+def within_year_range(listing: Dict, year_min, year_max) -> bool:
+    """True when the listing's parsed year falls in the configured range.
+
+    A listing whose year cannot be parsed is KEPT — unlike an unparseable
+    location, which is rejected. The difference is deliberate: an
+    unparseable location could hide out-of-state inventory, which is the
+    defect being fixed, whereas an unparseable year is common in real
+    listings and dropping those would discard genuine leads. Both bounds
+    None means no year constraint at all.
+    """
+    if year_min is None and year_max is None:
+        return True
+    text = (listing.get("title") or "") + " " + (listing.get("description") or "")
+    year = _parse_for_year(text).get("year")
+    if year is None:
+        return True
+    if year_min is not None and year < year_min:
+        return False
+    if year_max is not None and year > year_max:
+        return False
+    return True
+
+
+def fetch_for_config(provider, config, stop_check=None) -> Tuple[list, Dict]:
+    """Run every (keyword, city) input record and return raw listings.
+
+    One provider call per input record: the API takes exactly one keyword
+    per record and requires a city on each, so N keywords x M cities is
+    N*M calls. Verified 2026-07-28 — see search_config.input_records().
+    """
+    seen_ids = set()
+    raw_listings = []
+    calls = 0
+    for record in config.input_records():
+        if stop_check is not None and stop_check():
+            break
+        calls += 1
+        batch = provider.fetch_listings(
+            record["keyword"],
+            limit=config.limit_per_input,
+            extra_input={"city": record["city"]},
+            stop_check=stop_check,
+        )
+        for item in batch:
+            item_id = item.get("id")
+            if item_id and item_id in seen_ids:
+                continue  # same listing surfaced by two seeds
+            if item_id:
+                seen_ids.add(item_id)
+            raw_listings.append(item)
+    return raw_listings, {"provider_calls": calls}
+
+
 def run_fetch_and_score(
     provider,
     store: Store,
-    valuer: IronValueClient,
-    keyword: str,
-    limit: int,
+    valuer=None,
+    keyword: str = None,
+    limit: int = None,
     telegram: Optional[TelegramClient] = None,
     stop_check: Optional[callable] = None,
-) -> int:
-    """Fetch listings from `provider`, filter by configured price band and
-    category, and run each through process_listing.
+    odoo=None,
+    drafter=None,
+    config=None,
+    record_verdicts: bool = False,
+    on_alert=None,
+) -> Dict:
+    """Fetch per the active search config, enforce in-market, then score.
 
-    `stop_check`, if given, is called before each listing is processed;
-    if it returns True the loop stops immediately (used by the dashboard
-    so hitting Pause interrupts a fetch already in progress, instead of
-    only preventing the next scheduled refresh from starting).
+    `keyword` and `limit` are accepted for signature compatibility and
+    IGNORED — targeting comes from the config record, never from a
+    caller-supplied default. That is the point: no hardcoded search value
+    may survive anywhere in the scrape path.
 
-    Returns the number of raw records actually processed (may be less
-    than the number kept after filtering, if stopped early).
+    Raises InvalidSearchConfigError if there is no valid config. The run
+    aborts rather than falling back to anything.
 
-    Raises ScanAborted if the pause/stop fires during the (potentially
-    multi-minute) Bright Data poll, so the caller can distinguish a clean
-    pause from a real failure.
+    Returns a dict of run stats including the four yield counts.
     """
-    raw_listings = provider.fetch_listings(
-        keyword, limit=limit, extra_input=build_search_filters(), stop_check=stop_check
+    if config is None:
+        config = load_config()
+
+    raw_listings, fetch_stats = fetch_for_config(provider, config, stop_check=stop_check)
+
+    # GEOGRAPHIC ENFORCEMENT. The provider's city seed is a bias, not a
+    # filter (10/18 in-market at best), so this is what actually keeps
+    # out-of-state inventory out. See in_market.py.
+    market = filter_to_market(
+        raw_listings, config.allowed_states, record_verdicts=record_verdicts
     )
-    filtered_listings = [
-        raw for raw in raw_listings
-        if in_price_band(raw.get("price")) and matches_category(raw.get("category"))
-    ]
-    # Absence accounting uses the PRE-filter fetch (see record_absences).
-    record_absences(store, raw_listings)
+
+    # Tag EVERY in-market listing with a detected equipment category,
+    # whether or not enforcement is on. Tagging is always visible; the
+    # client should be able to see what the system found before deciding
+    # what to exclude. See equipment_category.py.
+    for raw in market.kept:
+        tag_listing(raw)
+    category_counts = summarize_categories(market.kept)
+
+    rejected_by_category = 0
+    filtered_listings = []
+    for raw in market.kept:
+        if not is_enabled(raw["equipment_category"], config.equipment_categories,
+                          config.require_known_category):
+            rejected_by_category += 1
+            continue
+        if (price_within(raw.get("price"), config.price_min, config.price_max)
+                and matches_category(raw.get("category"))
+                and matches_keywords(raw, config.keywords, config.excluded_keywords)
+                and within_year_range(raw, config.year_min, config.year_max)):
+            filtered_listings.append(raw)
+
+    # Absence accounting uses the IN-MARKET pre-content-filter set. Using
+    # the raw fetch would mark every known in-market listing absent on any
+    # scan whose seeds happened to surface mostly out-of-market records.
+    record_absences(store, market.kept)
     age_out_stale(store)
 
     processed = 0
@@ -177,7 +340,10 @@ def run_fetch_and_score(
         if stop_check is not None and stop_check():
             break
         try:
-            process_listing(raw, store, valuer, telegram)
+            process_listing(
+                raw, store, valuer, telegram,
+                odoo=odoo, drafter=drafter, on_alert=on_alert, config=config,
+            )
         except ScanAborted:
             raise
         except Exception as e:
@@ -186,4 +352,16 @@ def run_fetch_and_score(
             print(f"   ⚠️ Skipping listing {raw.get('id')} after error: {e}")
             continue
         processed += 1
-    return processed
+
+    stats = market.counts()
+    stats.update({
+        "provider_calls": fetch_stats["provider_calls"],
+        "kept_after_content_filters": len(filtered_listings),
+        "processed": processed,
+        "equipment_categories": category_counts,
+        "rejected_by_category": rejected_by_category,
+        "category_enforcement": config.require_known_category,
+        "verdicts": market.verdicts if record_verdicts else [],
+    })
+    print(f"   📍 {market.summary_line()}")
+    return stats

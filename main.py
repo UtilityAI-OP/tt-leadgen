@@ -2,7 +2,7 @@ import argparse
 import json
 import sys
 import time
-from odoo_client import OdooClient
+from odoo_client import OdooClient, OdooStageError
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -10,52 +10,22 @@ from listing_provider import ListingProvider
 from store import Store
 from scoring import compute_score, has_recent_price_drop
 from parsing import parse_tractor_data
-from ironvalue_client import IronValueClient
 from telegram_client import TelegramClient
-from pipeline import process_listing, record_absences, age_out_stale
-from config import SEARCH_KEYWORD, MAX_LISTINGS, SEARCH_CITY, MIN_PRICE, MAX_PRICE, SCORE_THRESHOLD, STALE_AFTER_DAYS, build_search_filters, in_price_band, matches_category
+from pipeline import (process_listing, record_absences, age_out_stale,
+                      run_fetch_and_score)
+from crm_routing import handle_qualified_listing
+# Re-exported so `main.Drafter` keeps working for existing callers.
+# This replaced MockOpenAI, a stub that made no model call at all.
+from drafting import Drafter
+from config import (SCORE_THRESHOLD, STALE_AFTER_DAYS,
+                    price_within, matches_category)
+from search_config import load_config, InvalidSearchConfigError
+from premium import buyers_premium, cap_reached, describe
+from run_stats import record_run_stats
+import credentials
+from credentials import MissingCredentialsError
 
-# ============================================================
-# MOCK SERVICES — replace these with real API calls later
-# ============================================================
-
-class MockOpenAI:
-    """Mock OpenAI client — generates a draft based on listing details."""
-    def generate_draft(self, listing: Dict, score: int, reasons: List[str], valuation: Dict) -> str:
-        title = listing.get("title", "tractor")
-        price = listing.get("price", 0)
-        has_valuation = bool(valuation and valuation.get("value"))
-        iron_value = valuation.get("value") if has_valuation else None
-
-        import random
-        if has_valuation:
-            templates = [
-                f"Hi! I saw your {title} listed for ${price:,.0f}. IronValue estimates it at ${iron_value:,.0f} — that's a great deal. We handle the listing and calls, you pay only when it sells. Let's talk!",
-                f"Interested in your {title}. Current asking ${price:,.0f} vs market ${iron_value:,.0f}. We consign tractors at 5% — we handle everything, you get the check. Want to discuss?",
-                f"Your {title} caught my eye. At ${price:,.0f}, it's well below the ${iron_value:,.0f} valuation. We specialize in selling tractors fast. No upfront cost — only 5% when it sells. Ready to chat?"
-            ]
-        else:
-            # No reliable valuation for this one (brand couldn't be
-            # detected) — don't quote a made-up market value.
-            templates = [
-                f"Hi! I saw your {title} listed for ${price:,.0f}. We specialize in selling tractors fast — we handle the listing and calls, you pay only when it sells. Let's talk!",
-                f"Interested in your {title} at ${price:,.0f}. We consign tractors at 5% — we handle everything, you get the check. Want to discuss?",
-            ]
-        draft = random.choice(templates)
-
-        # Only claim a price drop when the listing's price ACTUALLY dropped.
-        # This used to test `any("drop" in r.lower() for r in reasons)`,
-        # which matched the routine reason string "No price history for
-        # age/drop analysis" — so listings with no price history at all
-        # were told "I noticed the price recently dropped". That is a
-        # false claim in a message to a real seller. Never infer a factual
-        # claim about a listing from the prose of a score reason.
-        if has_recent_price_drop(listing):
-            draft += " I noticed the price recently dropped — that usually means you're motivated to sell, and I can help."
-
-        return draft
-
-def print_alert(listing: Dict, score: int, reasons: List[str], draft: str, valuation: Dict) -> None:
+def print_alert(listing: Dict, score: int, reasons: List[str], draft: str) -> None:
     """Console summary of an alert. The real Telegram notification is sent
     inside pipeline.process_listing via TelegramClient — this is just the
     CLI's human-readable log of the qualified lead + generated draft."""
@@ -64,9 +34,15 @@ def print_alert(listing: Dict, score: int, reasons: List[str], draft: str, valua
     print("="*60)
     print(f"📌 Title: {listing.get('title')}")
     print(f"💰 Asking: ${listing.get('price', 0):,.0f}")
-    if valuation and valuation.get("value"):
-        print(f"📊 IronValue: ${valuation['value']:,.0f}")
-        print(f"💵 Est. Commission (5%): ${valuation['value'] * 0.05:,.0f}")
+    # Premium on the SELLER'S asking price, capped. Previously an
+    # uncapped 5% of an internally-invented market value — wrong basis and
+    # wrong arithmetic. See premium.py.
+    prem = buyers_premium(listing.get("price"))
+    if prem is not None:
+        capped = " (at cap)" if cap_reached(listing.get("price")) else ""
+        print(f"💵 Est. buyer's premium [{describe()}]: ${prem:,.0f}{capped}")
+    else:
+        print("💵 Est. buyer's premium: unknown (no asking price)")
     print(f"📝 Reasons: {'; '.join(reasons)}")
     print(f"🔗 URL: {listing.get('url')}")
     print("\n📨 DRAFT MESSAGE:")
@@ -79,133 +55,110 @@ def print_alert(listing: Dict, score: int, reasons: List[str], draft: str, valua
 # MAIN SCANNER
 # ============================================================
 
-def run_scan():
-    """Full scan: fetch → store → valuate → score → alert."""
+def run_scan(record_verdicts: bool = False):
+    """Full scan: fetch → in-market filter → store → valuate → score → alert.
+
+    Targeting comes entirely from the persisted search config. There are
+    no hardcoded search values left in this path, and no fallback: an
+    absent or invalid config aborts the run with a logged error rather
+    than scanning something arbitrary.
+    """
     print("🔄 Starting full scan...", datetime.now().isoformat())
+
+    # CREDENTIAL GATE, FIRST. Before the search config, before any client
+    # is constructed, and before a single billable request. A scan that
+    # discovers halfway through that the CRM was never configured has
+    # already spent the money and already produced a partial result.
+    # Raises MissingCredentialsError naming every offending key.
+    credentials.enforce("CLI scan")
+
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        print(f"❌ Search configuration invalid — aborting scan: {e}")
+        return None
+
+    if not config.enabled:
+        print("⏸️  Search is disabled in the configuration — nothing to do.")
+        return None
+
     odoo = OdooClient()
+    # STAGE GATE. The credential gate above proved ODOO_STAGE_ID is set;
+    # this proves the id actually exists on the instance it points at.
+    # Stage ids are per-database and can be renamed or deleted at any
+    # time, so "it was right last month" is not evidence. Raises
+    # OdooStageError, which main() reports without a traceback.
+    stage = odoo.assert_stage_ok()
+    print(f"   {stage['message']}")
+
     # Initialize components
     provider = ListingProvider()
     store = Store()
-    valuer = IronValueClient()
-    drafter = MockOpenAI()
+    drafter = Drafter()
     telegram = TelegramClient()
     if not telegram.is_configured:
         print("   ⚠️ TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set in .env — Telegram alerts will be skipped.")
 
-    # Configuration (from PRD)
+    cities = ", ".join(f"{c['city']}, {c['state']}" for c in config.search_cities)
+    est = config.cost_estimate()
+    print(f"📥 Seeding from: {cities}")
+    print(f"   Keywords: {', '.join(config.keywords)}")
+    print(f"   In-market states (hard filter): {', '.join(config.allowed_states)}")
+    print(f"   {est['input_records']} input record(s) x {est['limit_per_input']} "
+          f"= up to {est['records_per_scan']} records "
+          f"(~${est['cost_per_scan']:.2f} at ${est['cost_per_record']}/record"
+          f"{'' if est['cost_rate_confirmed'] else ', UNVERIFIED rate'})")
 
-    # 1. Fetch listings
-    print(f"📥 Fetching up to {MAX_LISTINGS} listings in {SEARCH_CITY} (price band applied after fetch: ${MIN_PRICE:,.0f}-${MAX_PRICE:,.0f})...")
+    # Fetch + in-market enforcement + content filters + scoring + routing
+    # all run through the SAME pipeline the dashboard uses.
     try:
-        raw_listings = provider.fetch_listings(SEARCH_KEYWORD, limit=MAX_LISTINGS, extra_input=build_search_filters())
+        stats = run_fetch_and_score(
+            provider, store, None,
+            telegram=telegram, odoo=odoo, drafter=drafter,
+            config=config, on_alert=print_alert,
+            record_verdicts=record_verdicts,
+        )
     except Exception as e:
         # A fetch failure (network, rate-limit, bad response) aborts this
         # scan cleanly instead of crashing with a traceback. Next scheduled
         # run will retry.
-        print(f"❌ Bright Data fetch failed — aborting this scan: {e}")
-        return
-    print(f"✅ Fetched {len(raw_listings)} listings.")
-    record_count = len(raw_listings)
-    print(f"📊 BRIGHT DATA RECORDS: {record_count} listings fetched (${record_count * 0.0025:.2f} estimated cost)")
+        print(f"❌ Scan failed — aborting: {e}")
+        return None
 
-    # Absence accounting must use the PRE-filter fetch: a listing repriced
-    # out of the band or retagged into an excluded category is still
-    # present, and must never read as a delisting. Runs before the list is
-    # narrowed below. This only increments a staleness counter — it does
-    # not deactivate anything (see config.STALE_AFTER_DAYS).
-    absent = record_absences(store, raw_listings)
-    aged = age_out_stale(store)
-    print(f"   🕒 {absent} known listings absent from this fetch (staleness only, not deactivated).")
-    if aged:
-        print(f"   📉 {aged} listings aged out after {STALE_AFTER_DAYS} days unseen.")
+    record_run_stats(stats)
 
-    raw_listings = [
-        raw for raw in raw_listings
-        if in_price_band(raw.get("price")) and matches_category(raw.get("category"))
-    ]
-    print(f"🧹 {len(raw_listings)} listings remain after price band (${MIN_PRICE:,.0f}-${MAX_PRICE:,.0f}) and category filtering.")
-    
-    # 2. Process each listing
-    new_alert_count = 0
-    for raw in raw_listings:
-      try:
-        result = process_listing(raw, store, valuer, telegram)
-        if result is None:
-            print("⚠️ Skipping listing with no ID")
-            continue
-
-        listing, is_new_or_changed = result
-        listing_id = listing["id"]
-        if not is_new_or_changed:
-            print(f"⏭️  Listing {listing_id} unchanged, skipping further processing.")
-            continue
-
-        print(f"📋 Processing: {listing.get('title')} (ID: {listing_id})")
-        valuation = listing.get("valuation")
-        score = listing.get("score")
-        reasons = listing.get("score_reasons", [])
-        print(f"   ✅ Score: {score}/100")
-        
-        # 6. Check if alert is needed
-        if score >= SCORE_THRESHOLD:
-            draft = listing.get("draft_at_alert")
-
-            if not store.is_alerted(listing_id):
-
-                print("   🔔 Threshold met! Generating draft...")
-                # 7. Generate draft
-                draft = drafter.generate_draft(listing, score, reasons, valuation)
-                # 8. Console log (the real Telegram alert already fired in
-                # process_listing)
-                print_alert(listing, score, reasons, draft, valuation)
-                # 9. Record alert
-                store.mark_alerted(listing_id, score, draft)
-                new_alert_count += 1
-            else:
-                # Check if this is a price drop follow‑up
-                if has_recent_price_drop(listing) and not store.is_followup_alerted(listing_id):
-                    print("   📉 Price drop detected — sending follow‑up alert!")
-                    draft = f"FOLLOW‑UP: Price dropped! {drafter.generate_draft(listing, score, reasons, valuation)}"
-                    print_alert(listing, score, reasons, draft, valuation)
-                    store.mark_followup_alerted(listing_id)
-                else:
-                    print("   ⏳ Already alerted — skipping.")
-
-            # 10. CRM push — deliberately NOT gated on the alert flag.
-            # alerted_at and crm_pushed_at track two different things, so
-            # a push that failed on an earlier scan retries here without
-            # re-alerting a seller we have already contacted. Only a real
-            # Odoo record id (not the JSON-export fallback) sets the flag.
-            # Legacy imported records are stamped crm_push_suppressed so
-            # they cannot retroactively create CRM opportunities. The
-            # alerted flag alone would not stop this: alerting and the CRM
-            # push are deliberately independent, so suppression needs its
-            # own stamp.
-            if listing.get("crm_push_suppressed"):
-                print(f"   🚫 CRM push suppressed ({listing['crm_push_suppressed']}).")
-            elif not store.is_crm_pushed(listing_id):
-                if draft is None:
-                    draft = drafter.generate_draft(listing, score, reasons, valuation)
-                crm_record_id = odoo.push_lead(
-                    listing, score, draft, outreach_status="contacted"
-                )
-                if crm_record_id:
-                    store.mark_crm_pushed(listing_id, crm_record_id)
-        else:
-            print(f"   ⏸️ Score {score} below threshold {SCORE_THRESHOLD} — no alert.")
-      except Exception as e:
-        # Never let one bad record abort the whole scan.
-        print(f"   ⚠️ Skipping listing {raw.get('id')} after error: {e}")
-        continue
-
-    print(f"\n✅ Scan complete. {new_alert_count} new alerts sent.")
+    print(f"\n✅ Scan complete.")
+    print(f"   fetched {stats['fetched']} | in-market {stats['in_market']} | "
+          f"out-of-state {stats['out_of_state']} | "
+          f"unparseable-location {stats['unparseable_location']}")
+    if stats["rejected_states"]:
+        print(f"   rejected by state: {stats['rejected_states']}")
+    print(f"   {stats['kept_after_content_filters']} passed content filters, "
+          f"{stats['processed']} processed.")
     print(f"📁 Data stored in ./data/")
+    return stats
 
 def inspect_mode():
-    """FR-3: Fetch one record and pretty‑print it."""
+    """FR-3: Fetch one record and pretty‑print it.
+
+    Uses the saved config's first keyword/city like every other scrape
+    path — this was the fourth call site still reading the hardcoded
+    SEARCH_CITY, and it would have kept issuing untargeted lookups after
+    the rest was fixed.
+    """
     print("🔍 INSPECT MODE: Fetching one live listing from provider...")
+    credentials.enforce("CLI inspect")
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        print(f"❌ Search configuration invalid — cannot inspect: {e}")
+        return
+    record = config.input_records()[0]
+    print(f"   Using keyword={record['keyword']!r} city={record['city']!r}")
     provider = ListingProvider()
-    listings = provider.fetch_listings(SEARCH_KEYWORD, limit=1, extra_input=build_search_filters())
+    listings = provider.fetch_listings(
+        record["keyword"], limit=1, extra_input={"city": record["city"]}
+    )
     if listings:
         print(json.dumps(listings[0], indent=2))
         print("✅ Inspect finished.")
@@ -215,60 +168,170 @@ def inspect_mode():
 def dry_run_mode():
     """Rescore existing store without network calls. Also re-derives each
     listing's valuation from its already-stored title/description using
-    the current parser + IronValueClient, so previously-fabricated
-    (price*1.2) or missing valuations get backfilled with honest,
-    brand/age/hours-based numbers wherever a brand can now be parsed —
-    no re-fetch or API calls needed, since the listing text is already
-    on disk."""
+    the current parser, so make/model/hours/year are refreshed from the
+    listing text already on disk. No re-fetch and no API calls. No market
+    value is estimated — that model has been deleted (see scoring.py)."""
     print("🧪 DRY RUN: Re-valuing and rescoring all existing listings...")
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        print(f"❌ Search configuration invalid — cannot rescore: {e}")
+        return
     store = Store()
-    valuer = IronValueClient()
     listings = store.get_all_listings(active_only=True)
     print(f"📋 Found {len(listings)} active listings.")
 
-    backfilled = 0
+    identified = 0
     for listing in listings:
         listing_id = listing.get("id")
         text = (listing.get("title") or "") + " " + (listing.get("description") or "")
         parsed = parse_tractor_data(text)
-        make, model, hours, year = parsed.get("make"), parsed.get("model"), parsed.get("hours"), parsed.get("year")
+        if parsed.get("make"):
+            identified += 1
 
-        if make:
-            valuation = valuer.valuate(make, model or "Unknown", hours or 0, year)
-            backfilled += 1
-        else:
-            valuation = None  # honest: no brand detected, don't fabricate a number
-
-        store.update_valuation(listing_id, valuation)
-        score, reasons = compute_score(listing, valuation)
+        # Facts read from the seller's own words — make/model/hours/year.
+        # NOT a valuation: this path used to call a `valuer` object that
+        # no longer exists (the estimated-market-value model was deleted,
+        # see scoring.py), so --dry-run raised NameError on the first
+        # listing with a recognisable brand. Nothing is substituted for
+        # the deleted estimate; the parsed facts are simply refreshed.
+        store.update_parsed(listing_id, parsed)
+        score, reasons = compute_score(
+            listing,
+            price_min=config.price_min, price_max=config.price_max,
+        )
         store.update_score(listing_id, score, reasons)
         print(f"   {listing.get('title')[:30]}... → {score}/100")
-    print(f"✅ Dry run complete. {backfilled}/{len(listings)} listings got a real brand-based valuation.")
+    print(f"✅ Dry run complete. {identified}/{len(listings)} listings had a "
+          f"recognisable make parsed from their own text.")
 
 def clean_dataset_mode():
-    """Remove already-stored listings that fall outside the configured
-    price band (config.MIN_PRICE/MAX_PRICE) or are in an excluded
-    (e.g. toy) category. This cleans up data collected before those
-    filters existed — new scans are filtered automatically."""
+    """Remove already-stored listings outside the ACTIVE CONFIG's price
+    band or in an excluded category.
+
+    Reads the same band as the scrape filter and the scoring model —
+    there is no separate constant left to drift against.
+    """
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        print(f"❌ Search configuration invalid — cannot clean: {e}")
+        return
     store = Store()
     before = len(store.get_all_listings(active_only=False))
     removed = store.remove_where(
-        lambda l: not in_price_band(l.get("price")) or not matches_category(l.get("category"))
+        lambda l: not price_within(l.get("price"), config.price_min, config.price_max)
+        or not matches_category(l.get("category"))
     )
     after = before - removed
-    print(f"🧹 Removed {removed} listings outside the ${MIN_PRICE:,.0f}-${MAX_PRICE:,.0f} price band or excluded categories.")
+    lo = f"${config.price_min:,.0f}" if config.price_min is not None else "no minimum"
+    hi = f"${config.price_max:,.0f}" if config.price_max is not None else "no maximum"
+    print(f"🧹 Removed {removed} listings outside the {lo}-{hi} price band or excluded categories.")
     print(f"📊 {after} listings remain (was {before}).")
+
+def add_user_mode(username: str, admin: bool) -> int:
+    """Create an account from the terminal.
+
+    THE BOOTSTRAP PATH. There is no public sign-up, so the first
+    administrator cannot be created through the web UI — something has to
+    make the first account, and a self-registration page that only works
+    "the first time" is a page someone eventually re-enables.
+
+    The password is read with getpass: never a command-line argument,
+    because arguments land in shell history and in `ps` output for every
+    other user on the machine.
+    """
+    import getpass
+
+    from users import ROLE_ADMIN, ROLE_USER, UserError, UserStore
+
+    store = UserStore()
+    if store.count() == 0 and not admin:
+        print("❌ The first account must be an administrator — nobody would "
+              "be able to create any others. Re-run with --admin.")
+        return 1
+
+    password = getpass.getpass("Password (min 12 chars, not echoed): ")
+    confirm = getpass.getpass("Confirm password: ")
+    if password != confirm:
+        print("❌ Passwords do not match. Nothing was created.")
+        return 1
+
+    try:
+        user = store.create(username=username, password=password,
+                            role=ROLE_ADMIN if admin else ROLE_USER)
+    except UserError as e:
+        print(f"❌ {e}")
+        return 1
+
+    print(f"✅ Created {user.role} {user.username!r} (id {user.id}).")
+    print("   Start the dashboard (python main.py --dashboard) and sign in.")
+    if admin:
+        print("   Add the rest of the team from the dashboard's Users page.")
+    return 0
+
+
+def list_users_mode() -> int:
+    """Print the account list. Never prints a hash or a token."""
+    from users import UserStore
+
+    users = UserStore().all()
+    if not users:
+        print("No accounts yet. Create the first administrator with:")
+        print("   python main.py --add-user <name> --admin")
+        return 1
+    print(f"{'username':<20} {'role':<7} {'status':<12} {'telegram':<12} last login")
+    for u in users:
+        print(f"{u.username:<20} {u.role:<7} "
+              f"{'active' if u.active else 'deactivated':<12} "
+              f"{str(u.telegram_user_id or '-'):<12} {u.last_login_at or 'never'}")
+    return 0
+
+
+def check_mode() -> int:
+    """Report credential status and exit. Names and states only — never a
+    value, not even partially masked.
+
+    This is the first thing to run on a fresh install: it answers "is this
+    machine configured" without spending anything at the provider.
+    Returns a process exit code.
+    """
+    for line in credentials.report_lines():
+        print(line)
+    snapshot = credentials.status()
+    print()
+    if snapshot["ok"]:
+        print("✅ Every required credential is present.")
+        print("   Next: save a search configuration on the dashboard's "
+              "Settings page, then run `python main.py --scan`.")
+        return 0
+    print("❌ Not ready to run:")
+    for problem in snapshot["problems"]:
+        print(f"   * {problem['message']}")
+    print("\nCopy .env.example to .env and fill in the keys named above.")
+    return 1
+
 
 def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--dashboard", action="store_true", help="Launch the FastAPI dashboard server")
 
+    parser.add_argument("--check", action="store_true", help="Report credential status and exit (no network calls)")
+    parser.add_argument("--add-user", metavar="USERNAME", help="Create an account (password prompted, never echoed)")
+    parser.add_argument("--admin", action="store_true", help="With --add-user: make the account an administrator")
+    parser.add_argument("--list-users", action="store_true", help="List accounts (no hashes, no tokens)")
     parser.add_argument("--inspect", action="store_true", help="Fetch one record and exit")
     parser.add_argument("--dry-run", action="store_true", help="Rescore existing store without network")
     parser.add_argument("--clean", action="store_true", help="Remove stored listings outside the price band/category filters")
     parser.add_argument("--scan", action="store_true", help="Run a full scan (default if no flags)")
     args = parser.parse_args()
+    if args.check:
+        sys.exit(check_mode())
+    if args.add_user:
+        sys.exit(add_user_mode(args.add_user, args.admin))
+    if args.list_users:
+        sys.exit(list_users_mode())
     if args.dashboard:
         from dashboard import start_server
         start_server()
@@ -294,5 +357,17 @@ def main():
             run_scan()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except MissingCredentialsError as e:
+        # A configuration error, not a crash. Print the message — which
+        # names every offending key and where to obtain it — and exit
+        # non-zero, without a traceback that buries it.
+        print(f"\n❌ {e}\n")
+        sys.exit(2)
+    except OdooStageError as e:
+        # Same treatment: the message names the problem and lists every
+        # stage on the instance, which is what the operator needs.
+        print(f"\n❌ {e}\n")
+        sys.exit(3)
     

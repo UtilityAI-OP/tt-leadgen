@@ -35,14 +35,11 @@ class TelegramClient:
         title = listing.get("title", "Listing")
         price = listing.get("price", 0) or 0
         url = listing.get("url", "")
-        valuation = (listing.get("valuation") or {}).get("value")
 
         lines = [
             f"🚜 {title}",
             f"💰 ${price:,.0f}",
         ]
-        if valuation:
-            lines.append(f"📊 IronValue est: ${valuation:,.0f}")
         lines.append(f"⭐ Score: {score}/100")
         if url:
             lines.append(url)

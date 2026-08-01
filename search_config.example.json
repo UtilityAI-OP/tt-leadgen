@@ -1,0 +1,95 @@
+{
+  "_README": [
+    "EXAMPLE ONLY — this file is NOT loaded by the application.",
+    "The app reads data/search_config.json, which is created when you save",
+    "the Settings page. Nothing here takes effect until you do that.",
+    "Copy values from here into the Settings form if you want a starting point.",
+    "",
+    "WHY THERE IS NO AUTOMATIC DEFAULT: a configuration the operator never",
+    "chose looks identical to one they did. The original defect in this",
+    "project was a hardcoded city='Nebraska' that nobody had reviewed and",
+    "that silently returned zero Nebraska listings out of 431. The system",
+    "now refuses to scan rather than scan something nobody picked."
+  ],
+
+  "_search_cities": [
+    "SEED cities for the provider — a HINT, not a filter.",
+    "Bright Data requires a city on every request but biases rather than",
+    "restricts: seeding 'Grand Island' returned 76% and 88% Nebraska across",
+    "two measured runs on 2026-07-28, never 100%.",
+    "NEVER put a state name here — the API accepts it silently and returns",
+    "the wrong market entirely."
+  ],
+  "search_cities": [
+    {"city": "Grand Island", "state": "NE"},
+    {"city": "Hastings", "state": "NE"},
+    {"city": "Kearney", "state": "NE"},
+    {"city": "York", "state": "NE"}
+  ],
+
+  "_allowed_states": [
+    "The ACTUAL geographic filter, enforced locally after fetch on each",
+    "listing's own location. This is what keeps out-of-state inventory out.",
+    "Editable independently of the seed cities: seed from Nebraska and",
+    "still accept Iowa listings if you want that."
+  ],
+  "allowed_states": ["NE"],
+
+  "_keywords": [
+    "Used for provider-side discovery only. Results are NOT re-checked for",
+    "these words afterwards — real listings are titled by make and model",
+    "('2012 John Deere 4940'), and filtering on the word 'tractor' threw",
+    "away 13 of 19 in-market listings in a measured run.",
+    "COST: one provider request per keyword per city. 3 keywords x 4 cities",
+    "= 12 requests per scan."
+  ],
+  "keywords": ["tractor", "combine", "skid steer"],
+
+  "_excluded_keywords": [
+    "Enforced locally on title and description. The provider has no",
+    "exclusion feature, so this is the only place it can happen."
+  ],
+  "excluded_keywords": ["toy", "1/16", "1/32", "scale model", "pedal"],
+
+  "_bands": [
+    "null means unbounded on that end — not 'use a default'.",
+    "A listing whose YEAR cannot be read is KEPT (missing years are common).",
+    "A listing whose LOCATION cannot be read is REJECTED (it could hide",
+    "out-of-state inventory)."
+  ],
+  "price_min": 5000,
+  "price_max": 70000,
+  "year_min": null,
+  "year_max": null,
+
+  "_equipment_categories": [
+    "Detected category tagging is a HEURISTIC over seller-written text.",
+    "Valid keys: tractor, skid_steer, combine, implement, truck, mower, unknown.",
+    "require_known_category defaults to FALSE: listings are tagged but never",
+    "dropped, so you can see what the system finds before deciding what to",
+    "exclude. Turn it on only after reviewing a few runs' tagging."
+  ],
+  "equipment_categories": ["tractor", "skid_steer", "combine", "implement", "truck", "mower", "unknown"],
+  "require_known_category": false,
+
+  "_run": [
+    "limit_per_input is APPROXIMATE — requesting 25 returned 18 in one",
+    "snapshot and 23 in another. Treat cost estimates as an upper bound.",
+    "run_frequency: hourly | every_6h | daily"
+  ],
+  "score_threshold": 65,
+  "limit_per_input": 100,
+  "run_frequency": "daily",
+  "enabled": true,
+
+  "_cost": [
+    "cost_per_record defaults to Bright Data's published pay-as-you-go list",
+    "price (0.0015/record, July 2026). It is UNVERIFIED: the API token in",
+    "use gets HTTP 403 from the billing endpoint, so the account's actual",
+    "plan rate could not be read programmatically. Confirm it against your",
+    "own Bright Data plan, then set cost_rate_confirmed to true.",
+    "Whether errored records bill is also unknown."
+  ],
+  "cost_per_record": 0.0015,
+  "cost_rate_confirmed": false
+}

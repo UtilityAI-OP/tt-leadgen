@@ -104,43 +104,66 @@ class Store:
 
             if existing_index is not None:
                 existing = listings[existing_index]
-                normalized["first_seen"] = existing.get("first_seen", datetime.now().isoformat())
-                normalized["price_history"] = existing.get("price_history", [])
-                normalized["absent_count"] = existing.get("absent_count", 0)
-                normalized["alerted"] = existing.get("alerted", False)
-                normalized["followup_alerted"] = existing.get("followup_alerted", False)
-                normalized["telegram_alerted"] = existing.get("telegram_alerted", False)
-                normalized["valuation"] = existing.get("valuation")
-                normalized["score"] = existing.get("score")
-                normalized["score_reasons"] = existing.get("score_reasons", [])
 
                 old_price = existing.get("price")
                 new_price = normalized["price"]
                 if old_price != new_price:
-                    normalized["price_history"].append({
+                    # ------------------------------------------------------
+                    # MERGE INTO THE EXISTING RECORD. Do not replace it.
+                    #
+                    # This branch used to assign `normalized` over the whole
+                    # record, carrying forward an explicit allowlist of ten
+                    # fields. Everything not on that list was silently
+                    # destroyed by a price change — including:
+                    #
+                    #   crm_push_suppressed, alert_suppressed  the stamps that
+                    #       are the only reason a fabricated appraisal was
+                    #       never sent to a farmer (see archive_legacy.py)
+                    #   superseded, active                     the archive marks
+                    #   crm_pushed_at, crm_record_id           push dedupe
+                    #   contact_status, contact_history        the attribution
+                    #       trail this feature exists to keep
+                    #   make/model/hours/year, equipment_category
+                    #
+                    # So a price DROP — the strongest buying signal, and the
+                    # likeliest update — un-archived a superseded listing,
+                    # cleared its suppression, reset it to active, and made
+                    # it eligible to alert and push all over again.
+                    #
+                    # The fix is structural, not another entry on the list:
+                    # the record persists and only PROVIDER-OWNED fields are
+                    # overwritten. A field added anywhere in this system is
+                    # now preserved by default, and forgetting to list it is
+                    # no longer a data-loss bug.
+                    # ------------------------------------------------------
+                    history = existing.get("price_history") or []
+                    history.append({
                         "old_price": old_price,
                         "new_price": new_price,
                         "timestamp": datetime.now().isoformat(),
                         "changed_from": existing.get("url"),
                     })
-                    normalized["absent_count"] = 0
-                    listings[existing_index] = normalized
+                    existing.update(self._provider_fields(normalized))
+                    existing["price_history"] = history
+                    existing["absent_count"] = 0
                     self._write_listings(listings)
                     return True
                 else:
-                    existing["last_seen"] = normalized["last_seen"]
-                    existing["absent_count"] = 0
-                    existing["title"] = normalized["title"]
-                    existing["description"] = normalized["description"]
-                    existing["category"] = normalized["category"]
-                    existing["price"] = normalized["price"]
+                    # Same merge rule as the price-change branch above:
+                    # provider fields refresh, everything of ours persists.
                     # A sold listing normally keeps the same price, so it
-                    # arrives down THIS branch. Refreshing is_sold here is
+                    # arrives down THIS branch — refreshing is_sold here is
                     # what makes sale detection work at all.
-                    for k in ("is_sold", "condition", "brand", "currency",
-                              "source_timestamp"):
-                        if normalized.get(k) is not None:
-                            existing[k] = normalized[k]
+                    refreshed = self._provider_fields(normalized)
+                    # Never let a field the provider omitted this time
+                    # blank out one we already have. None means "not
+                    # reported", which is not "no longer true".
+                    for key in ("is_sold", "condition", "brand", "currency",
+                                "source_timestamp"):
+                        if refreshed.get(key) is None:
+                            refreshed.pop(key, None)
+                    existing.update(refreshed)
+                    existing["absent_count"] = 0
                     self._write_listings(listings)
                     return False
             else:
@@ -154,6 +177,26 @@ class Store:
                 listings.append(normalized)
                 self._write_listings(listings)
                 return True
+
+    # Fields the PROVIDER owns. A re-save overwrites exactly these and
+    # nothing else. Everything absent from this set is ours — bookkeeping,
+    # lifecycle, suppression, attribution — and survives every re-save.
+    #
+    # An allowlist is correct HERE, where a denylist would be wrong: if we
+    # forget to list a provider field, the listing shows slightly stale
+    # provider data until the next scan. If we forgot to list one of ours
+    # under the old inverted logic, a suppression stamp was destroyed.
+    # The failure modes are not comparable.
+    PROVIDER_FIELDS = (
+        "title", "price", "location", "description", "url", "image_url",
+        "posted_time", "category", "is_sold", "condition", "brand",
+        "currency", "source_timestamp", "last_seen",
+    )
+
+    @classmethod
+    def _provider_fields(cls, normalized: Dict) -> Dict:
+        return {k: normalized[k] for k in cls.PROVIDER_FIELDS
+                if k in normalized}
 
     def _find_index(self, listings: List[Dict], listing_id: str) -> Optional[int]:
         for idx, listing in enumerate(listings):
@@ -191,13 +234,41 @@ class Store:
                 return new_count
             return 0
 
-    def mark_alerted(self, listing_id: str, score: int, draft: str) -> None:
+    # ------------------------------------------------------------------
+    # SUPPRESSION STAMPS — DO NOT "OPTIMISE AWAY"
+    #
+    # `alert_suppressed` and `crm_push_suppressed` are the only reason a
+    # fabricated appraisal was never sent to a farmer.
+    #
+    # The old scoring model quoted an invented market value in outreach
+    # drafts, under Iron Solutions' real trademark. 19 of the 431 stored
+    # listings scored >= 65 under that model and every one of them
+    # carried a valuation, so all 19 would have generated a draft
+    # asserting an appraisal that never happened. Exactly one draft was
+    # ever produced; these stamps stopped the other 18.
+    #
+    # They are TWO independent fields on purpose. Alerting and the CRM
+    # push are decoupled so a failed push can retry without re-alerting a
+    # seller, which means `alerted=True` does NOT gate the push. Collapse
+    # them into one flag and a suppressed record becomes pushable again.
+    #
+    # Pinned by tests/test_legacy_import_suppression.py.
+    # ------------------------------------------------------------------
+
+    def mark_alerted(self, listing_id: str, score: int, draft: str,
+                     draft_source: Optional[str] = None) -> None:
         """Record that we alerted a human about this listing.
 
         This is deliberately independent of the CRM push (see
         mark_crm_pushed). One flag must not gate the other: a failed Odoo
         push should be retried on the next scan *without* re-sending an
         alert to a seller we have already pinged.
+
+        `draft_source` records HOW the draft was produced — "model" for a
+        generated one, "template" for the labelled fallback. It is stored
+        because a fallback draft makes no listing-specific claim, and a
+        reader six months from now must be able to tell the two apart
+        from the record rather than by inspecting the prose.
         """
         with self._lock():
             listings = self._read_listings()
@@ -207,6 +278,7 @@ class Store:
                 listings[idx]["alerted"] = True
                 listings[idx]["score_at_alert"] = score
                 listings[idx]["draft_at_alert"] = draft
+                listings[idx]["draft_source_at_alert"] = draft_source
                 listings[idx]["alerted_at"] = datetime.now().isoformat()
                 # Legacy key, kept so records written by older versions and
                 # anything still reading it stay consistent.
@@ -220,6 +292,7 @@ class Store:
                 "timestamp": datetime.now().isoformat(),
                 "score_at_alert": score,
                 "draft": draft,
+                "draft_source": draft_source,
                 "listing_url": listing_url,
             })
             self._write_alerts(alerts)
@@ -268,13 +341,88 @@ class Store:
                 listings[idx]["telegram_alerted"] = True
                 self._write_listings(listings)
 
-    def update_valuation(self, listing_id: str, valuation: Dict) -> None:
+    def update_parsed(self, listing_id: str, parsed: Dict) -> None:
+        """Store make/model/hours/year parsed from the listing's own text.
+
+        These are FACTS READ FROM THE SELLER'S WORDS, not estimates. This
+        replaces update_valuation(), which stored an internally-invented
+        market value; that model has been deleted (see scoring.py).
+        """
         with self._lock():
             listings = self._read_listings()
             idx = self._find_index(listings, listing_id)
-            if idx is not None:
-                listings[idx]["valuation"] = valuation
-                self._write_listings(listings)
+            if idx is None:
+                return
+            listings[idx]["make"] = (parsed or {}).get("make")
+            listings[idx]["model"] = (parsed or {}).get("model")
+            listings[idx]["hours"] = (parsed or {}).get("hours")
+            listings[idx]["year"] = (parsed or {}).get("year")
+            self._write_listings(listings)
+
+    # ------------------------------------------------------------------
+    # CONTACT ATTRIBUTION — who acted on this lead, and when.
+    #
+    # Distinct from `origin`/`written_at`, which record what CODE wrote a
+    # record. This records what PERSON acted on it. See contact_status.py.
+    # ------------------------------------------------------------------
+
+    def record_contact_transition(self, listing_id: str, to_state: str, user,
+                                  source: str, note: str = None) -> Dict:
+        """Move a lead to `to_state`, attributed to `user`.
+
+        The whole read-validate-write cycle happens INSIDE the lock. Two
+        people pressing "mark contacted" on the same lead at the same
+        moment is the expected case, not an edge case, and validating
+        against a listing read before the lock would let both succeed —
+        producing two CONTACTED entries and an attribution trail that
+        names two different people as first contact.
+
+        Returns the history entry that was appended. Raises
+        contact_status.InvalidTransition if the move is not allowed,
+        naming who got there first.
+        """
+        import contact_status
+
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                raise contact_status.InvalidTransition(
+                    f"No listing {listing_id!r} in the store.")
+            listing = listings[idx]
+            result = contact_status.apply_transition(
+                listing, to_state, user, source, note)
+            listing["contact_status"] = result["contact_status"]
+            listing["contact_history"] = result["contact_history"]
+            self._write_listings(listings)
+            return result["entry"]
+
+    def contact_state(self, listing_id: str) -> str:
+        import contact_status
+
+        return contact_status.current_state(self.get_listing(listing_id) or {})
+
+    def is_actioned(self, listing_id: str) -> bool:
+        """True once anyone has moved this lead off NEW.
+
+        Consulted by every outreach path so a contacted listing cannot
+        resurface for anybody — see contact_status.is_actioned.
+        """
+        import contact_status
+
+        return contact_status.is_actioned(self.get_listing(listing_id) or {})
+
+    def get_workable_listings(self) -> List[Dict]:
+        """Active listings nobody has acted on yet.
+
+        The list the team works from. A lead leaves it permanently the
+        moment anyone marks it, and there is no transition back to NEW
+        that could return it.
+        """
+        import contact_status
+
+        return [l for l in self.get_all_listings(active_only=True)
+                if not contact_status.is_actioned(l)]
 
     def update_score(self, listing_id: str, score: int, reasons: List[str]) -> None:
         with self._lock():

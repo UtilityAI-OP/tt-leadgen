@@ -1,0 +1,43 @@
+Tractor Tuesday Marketplace Scanner
+===================================
+
+WORK FOR HIRE — ALL RIGHTS ASSIGNED TO THE CLIENT
+
+This software was commissioned as work for hire and delivered to the
+client. All right, title and interest in the source code, documentation
+and accompanying materials in this repository vest in the client on
+delivery.
+
+The client may use, modify, extend, redistribute, sublicense and operate
+this software without restriction and without further permission, on any
+infrastructure, by any personnel they choose. The author retains no
+licence-back, no attribution requirement, and no residual claim over
+derivative works.
+
+No warranty is provided. The software is delivered as-is, with its known
+limitations stated plainly in docs/HANDOVER_SOURCE.md section 13 rather
+than disclaimed in the abstract.
+
+THIRD-PARTY DEPENDENCIES
+------------------------
+This repository contains no third-party source. Its dependencies are
+installed from PyPI and remain under their own licences, all permissive:
+
+    fastapi            MIT
+    starlette          BSD-3-Clause
+    uvicorn            BSD-3-Clause
+    pydantic           MIT            (via fastapi)
+    python-multipart   Apache-2.0
+    python-dotenv      BSD-3-Clause
+    requests           Apache-2.0
+    openai             Apache-2.0
+    pytest             MIT            (tests only)
+
+None is copyleft. None imposes a condition on how this software is used,
+modified or distributed. Running or shipping this system creates no
+obligation to publish changes.
+
+DATA
+----
+Listing data retrieved through Bright Data is subject to the client's own
+agreement with that provider. This software makes no claim over it.

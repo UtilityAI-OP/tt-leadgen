@@ -1,27 +1,117 @@
-from typing import Dict, List, Tuple, Optional
-from datetime import datetime
-from parsing import parse_tractor_data
-from config import MIN_PRICE, MAX_PRICE
+"""
+Lead scoring for a RECRUITMENT model.
 
-# Brand tier mapping – top tier = 15 points, others scale down
-BRAND_TIERS = {
-    "John Deere": 15,
-    "Case IH": 15,
-    "Kubota": 15,
-    "New Holland": 15,
-    "Massey Ferguson": 15,
-    "International Harvester": 12,
-    "Ford": 10,
-    "Fendt": 10,
-    "CLAAS": 10,
-    "AGCO": 8,
-    "Versatile": 8,
-    "Buhler": 8,
-    "Steyr": 8,
-    "Zetor": 5,
-    "SAME": 5,
-    "Deutz-Fahr": 5,
-    # default fallback: 5
+The question this answers: "how likely is this seller to consign this
+machine to an auction, and how much is that worth to us if they do?"
+
+WHAT THIS REPLACED, AND WHY
+---------------------------
+The previous model asked "is this machine a bargain?" — it awarded 45 of
+100 points for an asking price BELOW an estimated market value. That is
+buy-low arbitrage scoring, correct for a dealer buying inventory to
+resell, and wrong for a marketplace whose revenue is a capped percentage
+of hammer price: an underpriced machine earns LESS, and the discount goes
+to the buyer, not to the platform.
+
+It also produced the exact inversion you would predict. Measured against
+real Nebraska listings on 2026-07-28, the old model scored a $10,000
+zero-turn mower at 52 and a $160,000 Case IH Magnum 340 at 33, labelling
+the Magnum "priced above market". The three most valuable machines the
+system has ever seen all scored 31-34 out of 100.
+
+The estimated market value it compared against was a 16-row hand-typed
+make-to-value table with an arithmetic ceiling of $45,000 — it could not
+represent a six-figure machine at all. It has been deleted, not repaired:
+raising its ceiling would only have invented larger numbers.
+
+THE MODEL
+---------
+  BASE (100)
+    value       60  expected buyer's premium / premium cap. Monotonic and
+                    saturating exactly at the cap, because above the cap
+                    additional machine value earns the client nothing —
+                    but it is never a penalty.
+    category    30  how well the equipment matches what the platform moves
+    engagement  10  description completeness, as a proxy for a seller who
+                    is actually trying to sell. Reduced from 20 — it was
+                    maxing out on 53% of listings, which made it a flat
+                    bonus rather than a discriminator. See the weights.
+
+  BONUS (up to +25, clipped at 100)
+    recent price drop 15 (or a prior drop 10), plus up to 10 for a
+    listing that has sat unsold.
+
+Motivation is a BONUS rather than part of the base because the evidence
+for it only accrues after a listing has been seen more than once. Folding
+it into the base made every first-sighting score ~0 on that component, so
+the threshold measured "how long have we been watching" rather than "how
+good is this lead" — on the archived set that put 0 of 431 listings above
+threshold with a maximum score of 49.
+
+MISSING DATA IS MISSING
+-----------------------
+A listing with no asking price does not get a neutral or estimated value
+score. Its value component is not scored at all, the base is rescaled to
+what is actually known, and `basis` records why. Nothing is substituted.
+
+Weights and behaviour are pinned by tests/test_scoring.py.
+"""
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
+from config import parse_price, price_within
+from equipment_category import (
+    detect_category, TRACTOR, COMBINE, PLANTER, SPRAYER, TILLAGE, HAY,
+    SKID_STEER, IMPLEMENT, TRUCK, MOWER, UNKNOWN,
+)
+from premium import buyers_premium, configured_cap
+
+# WEIGHTS. Changed from 50/30/20 on 2026-07-31 after measuring engagement's
+# actual discriminating power against the 431 archived listings:
+#
+#   * 230 of 431 (53%) scored the FULL 20/20 on engagement, and 107 of the
+#     118 listings scoring >= 55. Exactly one listing scored 0.
+#   * At that distribution the component is near-binary. It was not
+#     ranking listings, it was handing almost all of them the same flat
+#     bonus and diluting the two components that do discriminate.
+#
+# Engagement is still worth something — a seller who wrote 200 characters
+# is more engaged than one who wrote 20 — so it is reduced, not deleted.
+# The 10 points move to value, which is the revenue term.
+#
+# The reweight reordered 413 of 431 listings, so it genuinely separates
+# rather than shifting everything uniformly.
+W_VALUE = 60
+W_CATEGORY = 30
+W_ENGAGEMENT = 10
+
+MAX_BONUS = 25
+BONUS_RECENT_DROP = 15
+BONUS_PRIOR_DROP = 10
+BONUS_MAX_AGE = 10
+
+# Fallback reference point when the premium is uncapped: the hammer price
+# at which the current published terms would cap out. Only used if the cap
+# is switched off, so "value" still has a scale.
+UNCAPPED_REFERENCE_PRICE = 150000.0
+
+# How well each detected category matches what the platform actually
+# moves. A HEURISTIC over a heuristic — equipment_category is itself
+# pattern-matched from seller text — so these are deliberately coarse.
+# UNKNOWN sits mid-range and is labelled unknown in the reasons; it is
+# never silently treated as a good match.
+CATEGORY_FIT = {
+    TRACTOR: 1.0,
+    COMBINE: 1.0,
+    PLANTER: 1.0,
+    SPRAYER: 1.0,
+    TILLAGE: 1.0,
+    HAY: 1.0,
+    SKID_STEER: 0.5,
+    IMPLEMENT: 0.5,
+    TRUCK: 0.15,
+    MOWER: 0.15,
+    UNKNOWN: 0.4,
 }
 
 
@@ -56,136 +146,214 @@ def has_recent_price_drop(listing) -> bool:
     return _is_drop(history[-1])
 
 
-def compute_score(listing: Dict, valuation: Optional[Dict] = None) -> Tuple[int, List[str]]:
+def implausible_price(value) -> Optional[str]:
+    """Describe why a price looks fabricated, or None if it looks real.
+
+    THE PROBLEM. "2026 Agco dt275b" at $1,234,567 and "ISO grass hay" at
+    $123,456 both scored 100. Keyboard mashes outranking real machines.
+
+    WHY NOT AN UPPER BOUND. The obvious fix — reject prices above some
+    ceiling — is the wrong one, and measurably so. A $250,000 bound would
+    discard a John Deere S780 combine, a Fendt 1050 Vario and a New
+    Holland CR10.90; a $500,000 bound still discards the Fendt. Those
+    six-figure machines are exactly the leads this system was rebuilt to
+    surface (see scoring.py's header: the old model scored a $160,000
+    Magnum at 33). Magnitude cannot distinguish a fabricated price from a
+    genuinely expensive one, because expensive machines really exist.
+
+    WHAT DOES WORK. The digit PATTERN. A price whose digits form a long
+    strictly ascending run (1234567), descending run (987654), or a single
+    repeated digit (1111111) is a keyboard mash or a placeholder. Real
+    asking prices essentially never look like that.
+
+    Measured against all 431 archived listings: 4 flagged, 0 false
+    positives. All four are $12,345, on listings titled "Tractor", "Skid
+    loader", and two dealer sale-event posts — placeholder prices, which
+    is precisely what this should catch. No genuine machine was flagged.
+
+    Minimum length 5 because short runs are ordinary: $12,000 has a
+    repeated digit, $4,321 is a descending run, and both are real prices.
+
+    NOT a discard. The listing is kept; only the price CLAIM is
+    disbelieved — see value_component().
     """
-    Compute score 0-100 and generate human-readable reasons.
+    price = parse_price(value)
+    if price <= 0:
+        return None
+    digits = str(int(price))
+    if len(digits) < 5:
+        return None
+    if len(set(digits)) == 1:
+        return f"price {digits} is a single repeated digit"
+    if all(int(digits[i + 1]) - int(digits[i]) == 1 for i in range(len(digits) - 1)):
+        return f"price {digits} is a sequential ascending digit run"
+    if all(int(digits[i]) - int(digits[i + 1]) == 1 for i in range(len(digits) - 1)):
+        return f"price {digits} is a sequential descending digit run"
+    return None
 
-    Valuation should be a dict with keys: 'value' (float), 'approx' (bool).
-    'approx' means the estimate had to guess at missing hours/year — a
-    wide gap on an approx valuation is lower-confidence than the same gap
-    backed by parsed hours+year, so it's weighted down accordingly below.
 
-    Component weights (sum to 100):
-      - Valuation gap (asking vs IronValue): 45 pts — the core signal
-      - Price drop / motivated seller:        15 pts
-      - Listing age:                          10 pts
-      - Brand tier:                           15 pts
-      - Listing quality (description):        10 pts
-      - Price-band fit (config MIN/MAX_PRICE): 5 pts
+def value_component(listing) -> Tuple[Optional[float], Optional[float]]:
+    """(points, premium) for the value component, or (None, None).
+
+    None means the asking price is unknown — the caller must treat that as
+    missing evidence, never as zero value.
+
+    An IMPLAUSIBLE price returns the same (None, None) as a missing one,
+    deliberately. "This number is not believable" and "there is no number"
+    are the same epistemic state, and the existing missing-data path is
+    already correct for it: the component is not scored, the base is not
+    rescaled, and `basis` records why. Inventing a separate penalty would
+    mean inventing a magnitude for it.
     """
-    reasons = []
-    score = 0.0
-
-    # 1. Valuation gap (45 points) — the main signal this tool exists for.
-    asking = listing.get("price", 0.0) or 0.0
-    if valuation and valuation.get("value"):
-        iron_value = valuation["value"]
-        is_approx = bool(valuation.get("approx"))
-        if iron_value > 0 and asking > 0:
-            gap_pct = (iron_value - asking) / iron_value  # positive if underpriced
-            gap_dollars = iron_value - asking
-
-            if gap_pct <= 0:
-                gap_score = 0.0
-            else:
-                # Linear up to a 35% gap, capped at full 45 points beyond
-                # that. This is deliberately less aggressive than an
-                # exponential curve that saturates by ~20% — a real
-                # 35%+ discount is rare, and treating 20% and 35% nearly
-                # the same understates genuinely exceptional deals.
-                gap_score = min(45.0, (gap_pct / 0.35) * 45.0)
-
-            # Approx valuations (no parsed hours/year — we guessed) get
-            # their gap contribution discounted, since the gap itself is
-            # less trustworthy when the estimate had less to go on.
-            if is_approx:
-                gap_score *= 0.6
-
-            score += gap_score
-
-            if gap_pct > 0.05:
-                confidence = " (approx. estimate — lower confidence)" if is_approx else ""
-                reasons.append(
-                    f"${gap_dollars:,.0f} under IronValue estimate ({gap_pct:.0%}){confidence}"
-                )
-            elif gap_pct < -0.05:
-                reasons.append(f"${-gap_dollars:,.0f} OVER IronValue estimate ({-gap_pct:.0%}) — priced above market")
-            else:
-                reasons.append("Priced close to IronValue estimate")
-        else:
-            reasons.append("Valuation missing — using neutral gap score")
-            score += 9  # neutral ~20% of 45
+    if implausible_price(listing.get("price")):
+        return None, None
+    price = parse_price(listing.get("price"))
+    if price <= 0:
+        return None, None
+    premium = buyers_premium(price)
+    if premium is None:
+        return None, None
+    cap = configured_cap()
+    if cap:
+        fraction = min(1.0, premium / cap)
     else:
-        reasons.append("Valuation unavailable — neutral scoring applied")
-        score += 9
+        fraction = min(1.0, price / UNCAPPED_REFERENCE_PRICE)
+    return W_VALUE * fraction, premium
 
-    # 2. Price drop / motivated seller signal (15 points)
-    price_history = listing.get("price_history", [])
-    if len(price_history) > 1:
-        has_drop = has_any_price_drop(listing)
-        if has_drop:
-            score += 15
-            reasons.append("Price dropped — motivated seller signal")
+
+def compute_score(listing: Dict, valuation=None,
+                  price_min: Optional[int] = None,
+                  price_max: Optional[int] = None) -> Tuple[int, List[str]]:
+    """Score 0-100 plus human-readable reasons.
+
+    `valuation` is accepted and IGNORED. It remains in the signature only
+    so existing callers do not break; the internal estimate it used to
+    carry has been deleted. Do not reintroduce a valuation term without
+    revisiting the business model — see this module's docstring.
+
+    `price_min`/`price_max` are accepted for the band-fit note in the
+    reasons; they no longer contribute points. The band is a search
+    filter, not a quality signal, under this model.
+    """
+    parts = score_breakdown(listing, price_min=price_min, price_max=price_max)
+    return parts["score"], parts["reasons"]
+
+
+def score_breakdown(listing: Dict, price_min: Optional[int] = None,
+                    price_max: Optional[int] = None) -> Dict:
+    """Full breakdown — every sub-score separately, for analysis.
+
+    The measurement harness reports these as their own columns so a
+    component's contribution can be judged against evidence rather than
+    argued about.
+    """
+    reasons: List[str] = []
+    basis: List[str] = []
+
+    base = 0.0
+    available = 0.0
+
+    # --- value ----------------------------------------------------------
+    value_points, premium = value_component(listing)
+    implausible = implausible_price(listing.get("price"))
+    if value_points is None:
+        if implausible:
+            # Flagged, not discarded. The listing stays in the funnel and
+            # a human can see both the flag and the seller's own number.
+            basis.append(f"implausible asking price ({implausible})")
+            reasons.append(
+                "Asking price looks fabricated — value not scored. "
+                f"({implausible})")
         else:
-            reasons.append("No price drops detected")
+            basis.append("no asking price")
+            reasons.append("Asking price unknown — value not scored")
     else:
-        reasons.append("No price history for age/drop analysis")
+        base += value_points
+        available += W_VALUE
+        cap = configured_cap()
+        at_cap = cap is not None and premium >= cap
+        reasons.append(
+            f"Est. buyer's premium ${premium:,.0f}"
+            + (" (at cap — more value earns no more)" if at_cap else "")
+        )
 
-    # Listing age (time since first_seen) – up to 10 points
+    # --- category fit ---------------------------------------------------
+    category = listing.get("equipment_category") or detect_category(listing)
+    fit = CATEGORY_FIT.get(category, CATEGORY_FIT[UNKNOWN])
+    category_points = W_CATEGORY * fit
+    base += category_points
+    available += W_CATEGORY
+    if category == UNKNOWN:
+        reasons.append("Equipment type could not be identified")
+    else:
+        reasons.append(f"Equipment type: {category}")
+
+    # --- seller engagement ----------------------------------------------
+    desc_len = len(listing.get("description") or "")
+    engagement_points = min(float(W_ENGAGEMENT), desc_len / 200.0 * W_ENGAGEMENT)
+    base += engagement_points
+    available += W_ENGAGEMENT
+    if desc_len > 100:
+        reasons.append("Detailed listing — engaged seller")
+    elif desc_len > 30:
+        reasons.append("Minimal listing detail")
+    else:
+        reasons.append("Very little listing detail")
+
+    # NO RESCALING. An earlier draft divided by the components we could
+    # evaluate, so a listing with no asking price but a good category and
+    # a full description scored 100 — the maximum possible, precisely
+    # because we knew least about it. Rescaling rewards missing data.
+    #
+    # Instead the value component simply contributes nothing, which caps
+    # an unpriced listing at W_CATEGORY + W_ENGAGEMENT + bonus, and
+    # `basis` records WHY it is capped. That keeps "we could not assess
+    # this" distinguishable from "we assessed it and it is weak" without
+    # letting an unknown outrank a known-good lead.
+    score = base
+
+    # --- motivation bonus -----------------------------------------------
+    bonus = 0.0
+    if has_recent_price_drop(listing):
+        bonus += BONUS_RECENT_DROP
+        reasons.append("Price recently dropped — strong consignment signal")
+    elif has_any_price_drop(listing):
+        bonus += BONUS_PRIOR_DROP
+        reasons.append("Price has dropped previously")
+    elif len(listing.get("price_history") or []) <= 1:
+        basis.append("no price history yet")
+
+    age_points = 0.0
     first_seen = listing.get("first_seen")
     if first_seen:
         try:
-            first = datetime.fromisoformat(first_seen)
-            now = datetime.now()
-            age_days = (now - first).total_seconds() / 86400.0
-            age_score = min(10, max(0, (age_days - 1) / 29 * 10))
-            score += age_score
-            if age_days > 7:
-                reasons.append(f"Listed for {age_days:.0f} days — longer listings may indicate motivated seller")
-            else:
-                reasons.append("Relatively new listing")
+            age_days = (datetime.now() - datetime.fromisoformat(first_seen)).days
+            age_points = min(float(BONUS_MAX_AGE),
+                             max(0.0, (age_days - 7) / 45.0 * BONUS_MAX_AGE))
+            if age_days > 21:
+                reasons.append(f"Unsold for {age_days} days — private sale stalling")
         except (ValueError, TypeError):
-            score += 5
-            reasons.append("Listing age unknown")
+            basis.append("unreadable listing age")
     else:
-        score += 5
-        reasons.append("Listing age unknown")
+        basis.append("listing age unknown")
+    bonus += age_points
+    bonus = min(float(MAX_BONUS), bonus)
 
-    # 3. Brand tier (15 points)
-    parsed = parse_tractor_data((listing.get("title") or "") + " " + (listing.get("description") or ""))
-    make = parsed.get("make")
-    if make and make in BRAND_TIERS:
-        score += BRAND_TIERS[make]
-        reasons.append(f"Brand: {make} — top-tier brand")
-    else:
-        score += 5
-        reasons.append("Unknown brand — neutral")
+    if price_min is not None or price_max is not None:
+        if not price_within(listing.get("price"), price_min, price_max):
+            reasons.append("Outside the configured price band")
 
-    # 4. Listing quality (10 points) — description completeness as a rough
-    # proxy for how much info the seller gave (0 for empty, full at 200+ chars).
-    desc = listing.get("description") or ""
-    desc_len = len(desc)
-    score += min(10, desc_len / 200 * 10)
-    if desc_len > 100:
-        reasons.append("Good description detail")
-    elif desc_len > 30:
-        reasons.append("Minimal description")
-    else:
-        reasons.append("Very short description — may be lower quality")
-
-    # 5. Price-band fit (5 points) — uses the SAME MIN_PRICE/MAX_PRICE as
-    # config.py's upstream filter, instead of a separate hardcoded band.
-    # Previously this used its own $8k-$120k range while config.py
-    # filtered scans to $5k-$70k, so a $6k listing that passed the filter
-    # could still lose points here for being "too cheap" against a
-    # different, disconnected threshold. Since everything scored has
-    # already passed the config band, this now just nudges down listings
-    # sitting right at the edges rather than fighting the filter.
-    if MIN_PRICE <= asking <= MAX_PRICE:
-        score += 5
-        reasons.append("Price within target band")
-    else:
-        reasons.append("Price outside target band")
-
-    score = max(0, min(100, score))
-    return int(round(score)), reasons
+    total = int(round(max(0, min(100, score + bonus))))
+    return {
+        "score": total,
+        "reasons": reasons,
+        "basis": basis,
+        "value": round(value_points, 2) if value_points is not None else None,
+        "premium": premium,
+        "category": category,
+        "price_implausible": implausible,   # None when the price looks real
+        "category_points": round(category_points, 2),
+        "engagement": round(engagement_points, 2),
+        "bonus": round(bonus, 2),
+        "base_rescaled": round(score, 2),
+    }

@@ -102,9 +102,10 @@ def test_absence_uses_prefilter_fetch_so_repricing_is_not_a_delisting(tmp_path):
     store = Store(data_dir=str(tmp_path))
     process_listing(raw("r1", price="$15000"), store, FakeValuer())
 
-    # Next scan: still present, but now priced above MAX_PRICE.
+    # Next scan: still present, but now priced above the configured max.
     prefilter = [raw("r1", price="$95000")]
-    postfilter = [r for r in prefilter if config.in_price_band(r["price"])]
+    postfilter = [r for r in prefilter
+                  if config.price_within(r["price"], 5000, 70000)]
     assert postfilter == [], "fixture must actually be filtered out"
 
     assert record_absences(store, prefilter) == 0, "present in fetch -> not absent"

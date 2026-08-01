@@ -1,4 +1,46 @@
-fastapi
-uvicorn
-requests
-python-dotenv
+# Tractor Tuesday Marketplace Scanner — runtime dependencies.
+#
+# Versions are pinned to what this was built and tested against. Pin, do
+# not float: an unpinned FastAPI or Starlette minor release has broken
+# this app's form handling before, and the failure looked like a bug in
+# our code.
+#
+# MINIMUM PYTHON: 3.10. Not our choice — every dependency below declares
+# requires-python >= 3.10. Our own code uses nothing newer than 3.8
+# syntax, so if you ever need an older interpreter, the dependencies are
+# what you would have to downgrade. Pinned by tests/test_portability.py.
+#
+# LICENCES: all permissive (MIT / BSD-3-Clause / Apache-2.0). Nothing
+# copyleft, nothing that constrains what you do with this software.
+
+# --- web layer -------------------------------------------------------
+# The dashboard, its JSON API, and the login/session layer.
+fastapi==0.139.2          # MIT.  Routing, dependency injection, validation
+starlette==1.3.1          # BSD-3. FastAPI's ASGI foundation; pinned because
+                          #        FastAPI's own pin is a range and this app
+                          #        depends on its form/middleware behaviour
+uvicorn==0.51.0           # BSD-3. The ASGI server that actually runs it
+
+# REQUIRED, NOT OPTIONAL. Starlette needs this to parse an HTML form body,
+# and the login page posts one. Without it GET /login renders perfectly and
+# POST /login returns 500 — nobody can sign in. This was a real shipping
+# bug; see docs/HANDOVER_SOURCE.md section 11.
+python-multipart==0.0.32  # Apache-2.0
+
+# --- configuration ---------------------------------------------------
+python-dotenv==1.2.2      # BSD-3. Loads .env. Every credential arrives here
+
+# --- outbound HTTP ---------------------------------------------------
+# Bright Data's REST API. Odoo uses stdlib xmlrpc.client, not this.
+requests==2.34.2          # Apache-2.0
+
+# --- outreach drafting -----------------------------------------------
+# OPTIONAL AT RUNTIME: if this package is absent the drafter degrades to
+# the labelled template exactly as it does for a missing API key, and no
+# scan fails. Installed by default so the feature works out of the box.
+openai==2.52.0            # Apache-2.0
+
+# --- test-only -------------------------------------------------------
+# Needed for `pytest`, not to run the app. Kept here rather than in a
+# separate file so there is one install step, not two.
+pytest==9.0.1             # MIT

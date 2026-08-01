@@ -11,12 +11,13 @@ execute_kw payload, not just a wrong Python call.
 
 Covered: successful create, auth failure, timeout, rejected create.
 """
+import json
 import socket
 import xmlrpc.client
 
 import pytest
 
-from odoo_client import OdooClient
+from odoo_client import OdooClient, OdooStageError
 
 
 # --- Mock transport ---------------------------------------------------
@@ -58,6 +59,10 @@ def make_client(tmp_path, responder):
         username="tester",
         api_key="test-key-not-a-real-secret",
         timeout=5,
+        # ODOO_STAGE_ID is required now: push_lead refuses to create a
+        # record without one, because Odoo would otherwise assign its
+        # lowest-sequence stage (typically "Contacted").
+        stage_id=1,
     )
     client.export_file = str(tmp_path / "odoo_export.json")
     transport = FakeTransport(responder)
@@ -98,8 +103,15 @@ def test_successful_create_returns_record_id_and_sends_expected_payload(tmp_path
     values = args[0]
     assert values["type"] == "opportunity"
     assert "2003 New Holland TN65" in values["name"]
-    # 5% commission on the IronValue estimate, not the asking price.
-    assert values["expected_revenue"] == pytest.approx(1050.0)
+    # Capped buyer's premium on the SELLER'S ASKING PRICE (18250 * 5%).
+    #
+    # Basis changed deliberately. It used to be 5% of the in-house
+    # "IronValue" estimate — but that estimate is a hardcoded make-to-value
+    # table, not a market measurement (see ironvalue_client.py), so
+    # expected_revenue was a percentage of a fabricated number. The asking
+    # price is at least the seller's own figure. Neither is the hammer
+    # price; the asking price is the better available proxy.
+    assert values["expected_revenue"] == pytest.approx(912.5)
     assert values["city"] == "Smithville, TX"
     assert "Hi there" in values["description"]
 
@@ -134,7 +146,7 @@ def test_ownership_and_attribution_are_stamped(tmp_path):
     client, transport = make_client(tmp_path, responder)
     client.user_id, client.team_id = 7, 1
     client.source_id, client.medium_id, client.campaign_id = 53, 7, 1
-    client.tag_ids, client.stage_id = [184, 226], None
+    client.tag_ids, client.stage_id = [184, 226], 12
 
     assert client.push_lead(LISTING, score=88, draft="d") == 4242
     values = transport.call_named("execute_kw")[0]["params"][5][0]
@@ -150,8 +162,8 @@ def test_ownership_and_attribution_are_stamped(tmp_path):
     assert values["tag_ids"] == [[6, 0, [184, 226]]]
     # queryable handle back to the marketplace listing
     assert values["referred"] == "123456789"
-    # stage_id unset -> key omitted, Odoo picks lowest-sequence stage
-    assert "stage_id" not in values
+    # The entry stage is always explicit — never left for Odoo to choose.
+    assert values["stage_id"] == 12
 
 
 def test_unset_attribution_ids_are_omitted_not_sent_as_none(tmp_path):
@@ -162,15 +174,74 @@ def test_unset_attribution_ids_are_omitted_not_sent_as_none(tmp_path):
 
     client, transport = make_client(tmp_path, responder)
     for attr in ("user_id", "team_id", "source_id", "medium_id",
-                 "campaign_id", "stage_id"):
+                 "campaign_id"):
         setattr(client, attr, None)
     client.tag_ids = []
+    # stage_id is NOT in that list: it is required, and an unset one is a
+    # refusal rather than an omission — see the next test.
 
     assert client.push_lead(LISTING, score=88, draft="d") == 4242
     values = transport.call_named("execute_kw")[0]["params"][5][0]
     for key in ("user_id", "team_id", "source_id", "medium_id",
-                "campaign_id", "stage_id", "tag_ids"):
+                "campaign_id", "tag_ids"):
         assert key not in values, f"{key} must be omitted when unset"
+
+
+def test_an_unset_stage_refuses_to_create_rather_than_letting_odoo_choose(tmp_path):
+    """The stage is the one id that must never be omitted.
+
+    Omitting it does not leave the field blank — Odoo fills it with its
+    lowest-sequence stage, which on a stock pipeline is named
+    "Contacted". Every sourced lead would then assert an outreach event
+    that never happened, silently, with no error anywhere. So an unset
+    stage refuses the create, preserves the lead locally, and returns
+    None so the next scan retries once it is configured.
+    """
+    def responder(handler, method, params):
+        return 7 if method == "authenticate" else 4242
+
+    client, transport = make_client(tmp_path, responder)
+    client.stage_id = None
+
+    assert client.push_lead(LISTING, score=88, draft="d") is None
+    assert transport.call_named("execute_kw") == [], (
+        "no record may be created without an explicit stage"
+    )
+    # The lead is preserved, not dropped.
+    with open(client.export_file) as f:
+        assert len(json.load(f)) == 1
+
+
+def test_assert_stage_ok_raises_when_the_configured_stage_is_absent(tmp_path):
+    """Stage ids are per-database and can be renamed or deleted by anyone
+    with CRM settings access. "It was right last month" is not evidence,
+    so the check runs live, every startup, and fails loudly."""
+    def responder(handler, method, params):
+        if method == "authenticate":
+            return 7
+        return [{"id": 1, "name": "New", "sequence": 1},
+                {"id": 2, "name": "Contacted", "sequence": 2}]
+
+    client, _ = make_client(tmp_path, responder)
+    client.stage_id = 999
+
+    with pytest.raises(OdooStageError) as excinfo:
+        client.assert_stage_ok()
+    message = str(excinfo.value)
+    assert "999" in message
+    # The operator is told what the valid options actually are.
+    assert "New (id 1)" in message and "Contacted (id 2)" in message
+
+
+def test_assert_stage_ok_passes_when_the_stage_exists(tmp_path):
+    def responder(handler, method, params):
+        if method == "authenticate":
+            return 7
+        return [{"id": 1, "name": "Sourced — Unworked", "sequence": 1}]
+
+    client, _ = make_client(tmp_path, responder)
+    client.stage_id = 1
+    assert client.assert_stage_ok()["name"] == "Sourced — Unworked"
 
 
 def test_create_passes_mail_suppressing_context(tmp_path):

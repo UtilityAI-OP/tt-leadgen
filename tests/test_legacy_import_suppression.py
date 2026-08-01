@@ -56,14 +56,41 @@ def test_suppression_stamp_is_independent_of_the_crm_flag(tmp_path):
     assert listing.get("crm_push_suppressed") == "legacy import"
 
 
-def test_main_checks_the_suppression_stamp_before_pushing():
-    """main.py must consult crm_push_suppressed, not just is_crm_pushed."""
+def test_push_checks_the_suppression_stamp_before_pushing():
+    """The CRM push must consult crm_push_suppressed, not just is_crm_pushed.
+
+    This guard used to read main.run_scan's source, where the push was
+    inlined. The push now lives in crm_routing.push_to_crm — shared by the
+    CLI scan and the dashboard/pipeline path — so the ordering is asserted
+    there instead. Same invariant, one location, and now it protects both
+    entry points rather than only the CLI.
+    """
     import inspect
-    src = inspect.getsource(main.run_scan)
+    from crm_routing import push_to_crm
+
+    src = inspect.getsource(push_to_crm)
     assert "crm_push_suppressed" in src
     idx_guard = src.index("crm_push_suppressed")
     idx_push = src.index("odoo.push_lead")
     assert idx_guard < idx_push, "suppression must be checked before pushing"
+
+
+def test_suppression_blocks_the_push_from_both_entry_points(tmp_path):
+    """Behavioural counterpart to the source check above: a suppressed
+    legacy record must not reach Odoo, whichever path routes it."""
+    from crm_routing import push_to_crm
+    from store import Store
+
+    store = Store(data_dir=str(tmp_path))
+    json.dump([LEGACY], open(tmp_path / "listings.json", "w"))
+
+    class ExplodingOdoo:
+        def push_lead(self, *a, **kw):
+            raise AssertionError("suppressed record reached Odoo")
+
+    listing = store.get_listing("legacy1")
+    assert push_to_crm(listing, 88, "draft", store, ExplodingOdoo()) == "suppressed"
+    assert store.is_crm_pushed("legacy1") is False
 
 
 def test_provenance_is_permanent_and_distinguishable():
@@ -85,5 +112,5 @@ def test_backfilled_history_entry_is_marked_and_is_not_a_drop():
     assert has_any_price_drop(LEGACY) is False
     assert has_recent_price_drop(LEGACY) is False
     # ...and therefore cannot produce a false drop claim.
-    draft = main.MockOpenAI().generate_draft(LEGACY, 88, [], {"value": 20000.0})
+    draft = main.Drafter().generate_draft(LEGACY, 88, [])
     assert "price recently dropped" not in draft

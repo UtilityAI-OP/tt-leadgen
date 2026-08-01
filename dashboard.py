@@ -1,20 +1,45 @@
 import json
 import os
+import sys
 import threading
 import time
 import webbrowser
 from datetime import datetime
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse
+from urllib.parse import quote
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 import uvicorn
 from listing_provider import ListingProvider
 from store import Store
-from ironvalue_client import IronValueClient
 from telegram_client import TelegramClient
+from odoo_client import OdooClient, OdooStageError
+from drafting import Drafter
 from pipeline import run_fetch_and_score
 from exceptions import ScanAborted
-from config import SEARCH_KEYWORD, MAX_LISTINGS, REFRESH_INTERVAL_MINUTES
+from config import REFRESH_INTERVAL_MINUTES
+from search_config import (load_config, save_config, InvalidSearchConfigError,
+                           SearchConfig, RUN_FREQUENCIES, RUNS_PER_DAY,
+                           US_STATES, DEFAULT_COST_PER_RECORD)
+from run_stats import record_run_stats, record_run_error, last_run, recent_runs
+from equipment_category import ALL_CATEGORIES, CATEGORY_LABELS
+from premium import configured_rate, configured_cap, describe
+from settings_page import SETTINGS_HTML
+from setup_page import SETUP_HTML
 from paths import BASE_DIR, DATA_DIR
+import settings
+import credentials
+from credentials import MissingCredentialsError
+import auth
+import contact_status
+from auth import require_admin, require_manager, require_user, current_user
+from auth_pages import (IDENTITY_CSS, USERS_HTML, identity_strip, login_page,
+                        request_account_page, set_password_page)
+from users import ROLE_ADMIN, UserError, UserStore
+import account_requests
+from account_requests import AccountRequestStore, RateLimiter, RequestError
+import admin_config
+from admin_config import AdminConfigError, AdminConfigStore
 
 app = FastAPI(title="Tractor Tuesday Dashboard")
 
@@ -44,8 +69,462 @@ refresh_thread = None
 DATA_FILE = os.path.join(DATA_DIR, "listings.json")
 
 _store = Store(data_dir=DATA_DIR)
-_valuer = IronValueClient()
 _telegram = TelegramClient()
+# The CRM/draft clients the CLI scan has always had. The dashboard path
+# lacked them entirely, which is why "Run now" never reached Odoo.
+_odoo = OdooClient()
+_drafter = Drafter()
+_users = UserStore(data_dir=DATA_DIR)
+auth.set_stores(auth.SessionStore(data_dir=DATA_DIR), _users)
+_requests = AccountRequestStore(data_dir=DATA_DIR)
+_rate = RateLimiter(data_dir=DATA_DIR)
+_admin_config = AdminConfigStore(data_dir=DATA_DIR)
+admin_config.set_store(_admin_config)
+
+
+# Nav shown only to admins. HIDING THESE IS PRESENTATION, NOT SECURITY —
+# every one of these routes independently refuses a non-admin with 403.
+# Both exist because they solve different problems: the route check is the
+# control, and hiding the link stops a rep clicking something that will
+# only reject them.
+# Shown beside the score-threshold field. The number is provisional and
+# calibrated against pre-fix data (config.SCORE_THRESHOLD, HANDOVER 12.0).
+# Shipping the field WITHOUT this would let an admin change it unaware;
+# shipping the warning without the audit log would mean nobody could
+# reconstruct why it changed. Neither ships alone.
+THRESHOLD_WARNING = (
+    "This number is PROVISIONAL. It was calibrated against 431 archived "
+    "listings collected under the broken geo-targeting — all sub-$25,000, "
+    "none near the buyer's premium cap. That is not the market this system "
+    "scans: one live run surfaced $215,000 and $185,000 machines, which "
+    "saturate the cap and score the full 60. On real inventory the score "
+    "distribution shifts upward and this value will be too low. Re-set it "
+    "from the first clean yield run, and say in the reason what you "
+    "observed."
+)
+
+ADMIN_NAV = """
+            <a class="refresh-btn" href="/settings" style="text-decoration:none">
+                <i class="fas fa-sliders-h"></i> SETTINGS
+            </a>
+            <a class="refresh-btn" href="/setup" style="text-decoration:none">
+                <i class="fas fa-key"></i> SETUP
+            </a>
+            <a class="refresh-btn" href="/users" style="text-decoration:none">
+                <i class="fas fa-users"></i> USERS
+            </a>"""
+
+
+def _page(html: str, user) -> str:
+    """Render a page template for `user`.
+
+    The identity strip is filled server-side, in the first paint.
+    Fetching it with JS would let a page render while "who am I" is still
+    blank — and someone can act in that window, which is exactly the
+    ambiguity this is meant to remove.
+    """
+    is_admin = getattr(user, "is_admin", False)
+    # The empty-state call to action. A rep offered an "Open settings"
+    # button gets a 403 for following an instruction the page gave them,
+    # which reads as a broken tool rather than a permission boundary.
+    # They are told who can fix it instead.
+    setup_cta = (
+        '<a href="/settings" class="refresh-btn" '
+        'style="text-decoration:none; display:inline-block;">'
+        '<i class="fas fa-sliders-h"></i> OPEN SETTINGS</a>'
+        if is_admin else
+        '<div style="font-size:13px; color:#6b5a1e; font-weight:600;">'
+        'An administrator needs to set this up &mdash; ask one of them to '
+        'open Search settings.</div>'
+    )
+    return (html.replace("__IDENTITY_CSS__", IDENTITY_CSS)
+                .replace("__ADMIN_NAV__", ADMIN_NAV if is_admin else "")
+                .replace("__SETUP_CTA__", setup_cta)
+                .replace("__IDENTITY__", identity_strip(user)))
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort client address for rate limiting.
+
+    X-Forwarded-For is honoured because this sits behind a proxy in any
+    real deployment, but it is CLIENT-SUPPLIED and trivially forged. It
+    is therefore only ever used to make the per-IP limit finer-grained —
+    the global limit, which no header can influence, is what actually
+    bounds the damage.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return getattr(request.client, "host", "unknown") or "unknown"
+
+
+# --- authentication ---------------------------------------------------
+
+@app.middleware("http")
+async def require_session(request: Request, call_next):
+    """Gate every route behind a session, by DEFAULT.
+
+    An allowlist, not a denylist (auth.PUBLIC_PATHS). A route added later
+    is protected until someone consciously exempts it, so the failure
+    mode of forgetting is a locked door rather than an open one — the
+    opposite of decorating each handler, where forgetting silently
+    exposes it.
+
+    Browser navigations get a redirect to /login; anything else gets a
+    401 with JSON, so a fetch() does not silently receive an HTML login
+    page and try to parse it as data.
+    """
+    path = request.url.path
+    if auth.is_public_path(path):
+        return await call_next(request)
+
+    if auth.current_user(request) is None:
+        if auth.wants_json(path) or request.method != "GET":
+            return JSONResponse(
+                content={"error": "Sign in to continue.", "login_url": "/login"},
+                status_code=401)
+        nxt = request.url.path
+        if request.url.query:
+            nxt += "?" + request.url.query
+        return RedirectResponse(f"/login?next={quote(nxt, safe='')}",
+                                status_code=303)
+
+    return await call_next(request)
+
+
+@app.get("/health")
+def health():
+    """Unauthenticated liveness probe. Reports nothing about the data —
+    only that the process is up, so it is safe to leave open."""
+    return JSONResponse(content={"status": "ok"})
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form(request: Request, next: str = "/", error: str = None):
+    if auth.current_user(request) is not None:
+        return RedirectResponse(next if next.startswith("/") else "/",
+                                status_code=303)
+    messages = {
+        "bad": "Incorrect username or password.",
+        "bootstrap": "No accounts exist yet. Create the first administrator "
+                     "with: python main.py --add-user <name> --admin",
+    }
+    return HTMLResponse(content=login_page(messages.get(error), next))
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    form = await request.form()
+    username = (form.get("username") or "").strip()
+    password = form.get("password") or ""
+    next_path = form.get("next") or "/"
+    if not next_path.startswith("/") or next_path.startswith("//"):
+        # Never redirect to an absolute or protocol-relative URL supplied
+        # in a form field — that is an open redirect.
+        next_path = "/"
+
+    user = _users.authenticate(username, password)
+    if user is None:
+        # One message for every failure mode: unknown user, wrong
+        # password, deactivated account. Distinguishing them tells an
+        # attacker which usernames exist.
+        return RedirectResponse(
+            f"/login?error=bad&next={quote(next_path, safe='')}",
+            status_code=303)
+
+    response = RedirectResponse(next_path, status_code=303)
+    auth.issue_session(response, user.id)
+    _users.record_login(user.id)
+    return response
+
+
+@app.get("/logout")
+@app.post("/logout")
+def logout(request: Request):
+    response = RedirectResponse("/login", status_code=303)
+    auth.clear_session(request, response)
+    return response
+
+
+@app.get("/request-account", response_class=HTMLResponse)
+def request_account_form(sent: bool = False, error: str = None):
+    """Public. Grants nothing — it renders a form."""
+    messages = {
+        "rate": "Too many requests from this address. Try again later, or ask "
+                "someone at the company to add you directly.",
+    }
+    return HTMLResponse(content=request_account_page(
+        error=messages.get(error, error), sent=sent))
+
+
+@app.post("/request-account")
+async def request_account_submit(request: Request):
+    """The ONLY unauthenticated write in the system.
+
+    Rate limited before anything is parsed or stored, because the cost we
+    are bounding is the write itself.
+    """
+    try:
+        _rate.check_and_record(_client_ip(request))
+    except RequestError as e:
+        return HTMLResponse(content=request_account_page(error=str(e)),
+                            status_code=429)
+
+    form = await request.form()
+    try:
+        _requests.submit(name=form.get("name"), email=form.get("email"),
+                         reason=form.get("reason"))
+    except RequestError as e:
+        return HTMLResponse(content=request_account_page(error=str(e)),
+                            status_code=400)
+    return RedirectResponse("/request-account?sent=true", status_code=303)
+
+
+@app.get("/setup-password", response_class=HTMLResponse)
+def setup_password_form(token: str = ""):
+    """Public, but useless without a valid single-use token.
+
+    Served no-store: the token is in the URL, and a cached copy of this
+    page on a shared machine would be a usable credential lying around.
+    """
+    try:
+        pending = _requests.peek_token(token)
+    except RequestError as e:
+        return HTMLResponse(content=set_password_page(error=str(e)),
+                            status_code=400,
+                            headers={"Cache-Control": "no-store"})
+    return HTMLResponse(
+        content=set_password_page(token=token, name=pending.get("name"),
+                                  role=pending.get("assigned_role")),
+        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/setup-password")
+async def setup_password_submit(request: Request):
+    form = await request.form()
+    token = form.get("token") or ""
+    password = form.get("password") or ""
+    confirm = form.get("confirm") or ""
+
+    def again(message, status_code=400):
+        try:
+            pending = _requests.peek_token(token)
+        except RequestError as e:
+            return HTMLResponse(content=set_password_page(error=str(e)),
+                                status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        return HTMLResponse(
+            content=set_password_page(token=token, name=pending.get("name"),
+                                      role=pending.get("assigned_role"),
+                                      error=message),
+            status_code=status_code, headers={"Cache-Control": "no-store"})
+
+    if password != confirm:
+        # The token is NOT consumed here — a mistyped confirmation must
+        # not cost someone their setup link.
+        return again("Those passwords do not match.")
+
+    try:
+        _requests.redeem(token=token, username=form.get("username"),
+                         password=password, user_store=_users)
+    except RequestError as e:
+        return again(str(e))
+    return HTMLResponse(content=set_password_page(done=True),
+                        headers={"Cache-Control": "no-store"})
+
+
+# --- request queue (admin only) ---------------------------------------
+
+@app.get("/api/requests")
+def api_requests(user=Depends(require_admin)):
+    return JSONResponse(content={"requests": _requests.all()})
+
+
+@app.post("/api/requests/{request_id}/approve")
+async def api_approve_request(request_id: str, request: Request,
+                              user=Depends(require_admin)):
+    """Approve and mint the setup token.
+
+    The ROLE comes from the admin's payload, never from the request row —
+    the requester had no way to express one in the first place.
+    """
+    payload = await request.json()
+    try:
+        result = _requests.approve(request_id, payload.get("role"), user)
+    except RequestError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    # The plaintext token is returned exactly once, to the approving
+    # admin, and is never stored or logged.
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/requests/{request_id}/deny")
+async def api_deny_request(request_id: str, request: Request,
+                           user=Depends(require_admin)):
+    payload = await request.json()
+    try:
+        result = _requests.deny(request_id, user, payload.get("reason"))
+    except RequestError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content={"ok": True, "request": result})
+
+
+@app.post("/api/requests/{request_id}/reissue")
+def api_reissue_request(request_id: str, user=Depends(require_admin)):
+    try:
+        result = _requests.reissue(request_id, user)
+    except RequestError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+# --- admin configuration ----------------------------------------------
+
+@app.get("/api/admin-config")
+def api_admin_config(user=Depends(require_admin)):
+    """Current values, their source, and the change history.
+
+    `source` distinguishes "an admin decided this" from "nobody has
+    decided yet, so it is the documented default" — which is the
+    difference between a number someone owns and a number someone
+    inherited.
+    """
+    return JSONResponse(content={
+        "settings": _admin_config.all(),
+        "history": _admin_config.history(limit=25),
+        "threshold_warning": THRESHOLD_WARNING,
+        "premium_description": describe(),
+    })
+
+
+@app.post("/api/admin-config")
+async def api_save_admin_config(request: Request, user=Depends(require_admin)):
+    """Save one setting. Validated, attributed, and recorded.
+
+    One field per call, deliberately. A bulk save would either apply a
+    single reason to several unrelated changes or record none at all, and
+    the audit entry is the point.
+    """
+    payload = await request.json()
+    try:
+        entry = _admin_config.set(
+            field=payload.get("field"), value=payload.get("value"),
+            user=user, reason=payload.get("reason"))
+    except AdminConfigError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content={"ok": True, "entry": entry})
+
+
+@app.get("/api/me")
+def api_me(user=Depends(require_user)):
+    return JSONResponse(content=user.public())
+
+
+# --- user management (admin only) -------------------------------------
+
+@app.get("/users", response_class=HTMLResponse)
+def users_page(user=Depends(require_admin)):
+    return HTMLResponse(content=_page(USERS_HTML, user))
+
+
+@app.get("/api/users")
+def api_users(user=Depends(require_admin)):
+    return JSONResponse(content={"users": [u.public() for u in _users.all()]})
+
+
+@app.post("/api/users")
+async def api_create_user(request: Request, user=Depends(require_admin)):
+    payload = await request.json()
+    try:
+        created = _users.create(
+            username=payload.get("username"),
+            password=payload.get("password") or "",
+            role=payload.get("role", "user"),
+            display_name=payload.get("display_name"),
+        )
+    except UserError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content=created.public())
+
+
+@app.post("/api/users/{user_id}/active")
+async def api_set_active(user_id: str, request: Request,
+                         user=Depends(require_admin)):
+    payload = await request.json()
+    active = bool(payload.get("active"))
+    try:
+        _users.set_active(user_id, active)
+    except UserError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    revoked = 0
+    if not active:
+        # Deactivation takes effect NOW, not when their cookie expires.
+        # This is the reason sessions are server-side; see auth.py.
+        revoked = auth.stores()[0].destroy_for_user(user_id)
+    return JSONResponse(content={"ok": True, "sessions_revoked": revoked})
+
+
+@app.post("/api/users/{user_id}/role")
+async def api_set_role(user_id: str, request: Request,
+                       user=Depends(require_admin)):
+    payload = await request.json()
+    try:
+        _users.set_role(user_id, payload.get("role"))
+    except UserError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content={"ok": True})
+
+
+@app.post("/api/users/{user_id}/telegram")
+async def api_set_telegram(user_id: str, request: Request,
+                           user=Depends(require_admin)):
+    payload = await request.json()
+    try:
+        _users.set_telegram_id(user_id, payload.get("telegram_user_id"))
+    except UserError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    return JSONResponse(content={"ok": True})
+
+
+# --- contact status (attribution) -------------------------------------
+
+@app.get("/api/listings/{listing_id}/contact")
+def api_contact_status(listing_id: str, user=Depends(require_user)):
+    listing = _store.get_listing(listing_id)
+    if listing is None:
+        return JSONResponse(content={"error": "No such listing."},
+                            status_code=404)
+    return JSONResponse(content=contact_status.summarise(listing))
+
+
+@app.post("/api/listings/{listing_id}/contact")
+async def api_set_contact_status(listing_id: str, request: Request,
+                                 user=Depends(require_user)):
+    """Record a status transition, attributed to the signed-in user.
+
+    The actor is taken from the SESSION, never from the request body. A
+    caller cannot act on someone else's behalf, which is the property
+    that makes the attribution trail worth anything.
+    """
+    payload = await request.json()
+    try:
+        entry = _store.record_contact_transition(
+            listing_id,
+            to_state=payload.get("state"),
+            user=user,
+            source=contact_status.SOURCE_DASHBOARD,
+            note=payload.get("note"),
+        )
+    except contact_status.InvalidTransition as e:
+        return JSONResponse(content={"error": str(e)}, status_code=409)
+    return JSONResponse(content={"ok": True, "entry": entry})
+
+
+@app.get("/api/listings/workable")
+def api_workable(user=Depends(require_user)):
+    """Active listings nobody has acted on. The team's working list."""
+    listings = _store.get_workable_listings()
+    return JSONResponse(content={"count": len(listings), "listings": listings})
 
 # Embedded sample data (fallback)
 SAMPLE_DATA = [
@@ -60,8 +539,7 @@ SAMPLE_DATA = [
         "last_seen": "2026-07-22T01:00:00",
         "active": True,
         "score": 82,
-        "score_reasons": ["Listed 24% under IronValue", "Price dropped", "Top-tier brand"],
-        "valuation": {"value": 32500, "approx": False},
+        "score_reasons": ["Est. buyer's premium $925", "Equipment type: tractor", "Price dropped"],
         "price_history": [
             {"old_price": None, "new_price": 18500, "timestamp": "2026-07-20T14:30:00"},
             {"old_price": 18500, "new_price": 17500, "timestamp": "2026-07-21T10:00:00"}
@@ -79,8 +557,7 @@ SAMPLE_DATA = [
         "last_seen": "2026-07-22T01:00:00",
         "active": True,
         "score": 65,
-        "score_reasons": ["Close to valuation", "No price drops", "Top-tier brand"],
-        "valuation": {"value": 34000, "approx": False},
+        "score_reasons": ["Est. buyer's premium $1,600", "Equipment type: tractor", "No price drops"],
         "price_history": [
             {"old_price": None, "new_price": 32000, "timestamp": "2026-07-19T09:15:00"}
         ],
@@ -97,8 +574,7 @@ SAMPLE_DATA = [
         "last_seen": "2026-07-22T01:00:00",
         "active": True,
         "score": 91,
-        "score_reasons": ["Listed 35% under IronValue", "Price dropped", "Top-tier brand", "Low hours"],
-        "valuation": {"value": 64000, "approx": False},
+        "score_reasons": ["Est. buyer's premium $2,075", "Equipment type: tractor", "Price dropped"],
         "price_history": [
             {"old_price": None, "new_price": 45000, "timestamp": "2026-07-18T16:45:00"},
             {"old_price": 45000, "new_price": 41500, "timestamp": "2026-07-20T08:30:00"}
@@ -127,28 +603,72 @@ def get_listings():
 
     return JSONResponse(content={"error": "No cached actual data yet. Call /data/refresh."}, status_code=404)
 
-def _fetch_and_store(keyword: str, limit: int) -> int:
+def _fetch_and_store(keyword: str = None, limit: int = None) -> dict:
     """Fetch listings and run them through the SAME pipeline main.py's CLI
-    scan uses (filter by price band + category, then store -> valuate ->
-    score -> Telegram alert), so the dashboard never drifts out of sync
-    with the CLI scan's filtering/alerting logic again."""
-    provider = ListingProvider()
-    return run_fetch_and_score(
-        provider, _store, _valuer, keyword, limit, telegram=_telegram,
-        stop_check=lambda: pause_event.is_set() or refresh_event.is_set(),
-    )
+    scan uses (in-market enforcement, content filters, store -> valuate ->
+    score -> Telegram alert -> Odoo push), so the dashboard never drifts
+    out of sync with the CLI scan again.
 
-def _record_success(fetched_count: int) -> None:
+    `keyword`/`limit` are ignored — targeting comes from the persisted
+    search config, and a missing or invalid config aborts the run.
+    """
+    # CREDENTIAL GATE, FIRST — same gate the CLI scan applies, before any
+    # client is constructed and before a single billable request. Raises
+    # MissingCredentialsError naming every offending key; callers surface
+    # that message rather than retrying.
+    credentials.enforce("dashboard scan")
+    # STAGE GATE. Proves the configured entry stage exists on the live
+    # instance, not merely that a number was typed into .env. Raises
+    # OdooStageError; the caller surfaces the message.
+    _odoo.assert_stage_ok()
+    provider = ListingProvider()
+    config = load_config()
+    stats = run_fetch_and_score(
+        provider, _store, None, telegram=_telegram,
+        stop_check=lambda: pause_event.is_set() or refresh_event.is_set(),
+        # Without these a dashboard-triggered scan alerted on Telegram but
+        # never created a single Odoo opportunity — the CRM push existed
+        # only in main.py's CLI path. Same clients, same routing, both ways.
+        odoo=_odoo, drafter=_drafter,
+        config=config,
+    )
+    record_run_stats(stats, data_dir=DATA_DIR)
+    return stats
+
+def _record_success(stats) -> None:
+    """Record a completed run. `stats` is the pipeline's yield dict."""
+    stats = stats or {}
     with refresh_lock:
         REFRESH_STATE.update({
             "status": "idle",
             "message": "Refresh complete.",
             "last_success": datetime.utcnow().isoformat(),
-            "record_count": fetched_count,
+            "record_count": stats.get("fetched", 0),
+            # The four yield counts the client needs to see: paying for
+            # `fetched` but only `in_market` is usable.
+            "fetched": stats.get("fetched", 0),
+            "in_market": stats.get("in_market", 0),
+            "out_of_state": stats.get("out_of_state", 0),
+            "unparseable_location": stats.get("unparseable_location", 0),
+            "rejected_states": stats.get("rejected_states", {}),
             "next_refresh": None,
             "consecutive_failures": 0,
             "last_error": None,
         })
+
+
+def _refresh_interval_seconds() -> int:
+    """Poll cadence from the active config's run_frequency.
+
+    Falls back to config.REFRESH_INTERVAL_MINUTES only when NO valid
+    search config exists — in which case the worker is not going to scan
+    anyway, it just needs a sane sleep before rechecking.
+    """
+    try:
+        freq = load_config().run_frequency
+    except InvalidSearchConfigError:
+        return REFRESH_INTERVAL_MINUTES * 60
+    return int(86400 / RUNS_PER_DAY[freq])
 
 
 def _record_failure(exc: Exception) -> int:
@@ -171,13 +691,33 @@ def _record_failure(exc: Exception) -> int:
 
 
 def _periodic_refresh_worker():
-    refresh_interval = REFRESH_INTERVAL_MINUTES * 60
     while not refresh_event.is_set():
+        refresh_interval = _refresh_interval_seconds()
+
         if pause_event.is_set():
             with refresh_lock:
                 REFRESH_STATE["status"] = "paused"
                 REFRESH_STATE["message"] = "Search paused."
             refresh_event.wait(5)
+            continue
+
+        # An absent/invalid config, or one switched off, must not scan —
+        # and must say so rather than failing silently.
+        try:
+            cfg = load_config()
+        except InvalidSearchConfigError as e:
+            with refresh_lock:
+                REFRESH_STATE["status"] = "unconfigured"
+                REFRESH_STATE["message"] = f"No valid search configuration: {e}"
+                REFRESH_STATE["last_error"] = str(e)[:200]
+            _interruptible_wait(refresh_interval)
+            continue
+
+        if not cfg.enabled:
+            with refresh_lock:
+                REFRESH_STATE["status"] = "disabled"
+                REFRESH_STATE["message"] = "Search is disabled in settings."
+            _interruptible_wait(refresh_interval)
             continue
 
         print("[Scheduler] Running periodic Bright Data refresh...")
@@ -187,7 +727,7 @@ def _periodic_refresh_worker():
             REFRESH_STATE["last_run"] = datetime.utcnow().isoformat()
 
         try:
-            fetched_count = _fetch_and_store(SEARCH_KEYWORD, MAX_LISTINGS)
+            stats = _fetch_and_store()
         except ScanAborted:
             # Clean pause during polling — not a failure, don't count it.
             print("[Scheduler] Refresh paused mid-fetch.")
@@ -197,6 +737,7 @@ def _periodic_refresh_worker():
             continue
         except Exception as e:
             count = _record_failure(e)
+            record_run_error(str(e), data_dir=DATA_DIR)
             print(f"[Scheduler] Bright Data fetch failed ({count}): {e}")
             # Exponential backoff, capped, so a persistent outage doesn't
             # hammer the API every interval.
@@ -204,8 +745,9 @@ def _periodic_refresh_worker():
             _interruptible_wait(backoff)
             continue
 
-        _record_success(fetched_count)
-        print(f"[Scheduler] Refresh complete: {fetched_count} records fetched")
+        _record_success(stats)
+        print(f"[Scheduler] Refresh complete: {stats.get('fetched', 0)} fetched, "
+              f"{stats.get('in_market', 0)} in-market")
         _interruptible_wait(refresh_interval)
 
 def _interruptible_wait(total_seconds: int, step: int = 5):
@@ -226,19 +768,52 @@ def _start_background_refresh():
         refresh_thread.start()
         print(f"[Dashboard] Background refresh thread started ({REFRESH_INTERVAL_MINUTES}-minute interval)")
 
-def _refresh_worker(keyword: str, limit: int):
+def _refresh_worker(keyword: str = None, limit: int = None):
     try:
-        fetched_count = _fetch_and_store(keyword, limit)
-        _record_success(fetched_count)
+        stats = _fetch_and_store()
+        _record_success(stats)
     except ScanAborted:
         with refresh_lock:
             REFRESH_STATE["status"] = "paused"
             REFRESH_STATE["message"] = "Search paused."
     except Exception as exc:
         _record_failure(exc)
+        record_run_error(str(exc), data_dir=DATA_DIR)
 
 @app.post("/data/refresh")
-def refresh_listings(keyword: str = SEARCH_KEYWORD, limit: int = MAX_LISTINGS):
+def refresh_listings(user=Depends(require_manager)):
+    """Run now. Targeting comes from the saved config — this endpoint
+    takes no search parameters, so a scan can never be triggered with
+    values that were never validated."""
+    # Checked here, before ListingProvider() is constructed. Constructing
+    # it would also fail on a missing Bright Data key, but this route
+    # would report it as a generic "unable to initialize" — losing the
+    # name of the key that is actually missing, which is the only part
+    # the operator needs.
+    try:
+        credentials.enforce("dashboard Run now")
+    except MissingCredentialsError as e:
+        return JSONResponse(
+            content={"status": "unconfigured", "message": str(e),
+                     "missing": [p["key"] for p in credentials.status()["problems"]],
+                     "setup_url": "/setup"},
+            status_code=400,
+        )
+
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        return JSONResponse(
+            content={"status": "unconfigured", "message": str(e)}, status_code=400
+        )
+
+    if not config.enabled:
+        return JSONResponse(
+            content={"status": "disabled",
+                     "message": "Search is disabled in Settings. Enable it to run a scan."},
+            status_code=409,
+        )
+
     try:
         provider = ListingProvider()
     except Exception:
@@ -255,12 +830,12 @@ def refresh_listings(keyword: str = SEARCH_KEYWORD, limit: int = MAX_LISTINGS):
             return JSONResponse(content={"status": "running", "message": "Refresh already in progress."})
         REFRESH_STATE.update({"status": "running", "message": "Refresh started.", "last_run": datetime.utcnow().isoformat()})
 
-    thread = threading.Thread(target=_refresh_worker, args=(keyword, limit), daemon=True)
+    thread = threading.Thread(target=_refresh_worker, daemon=True)
     thread.start()
     return JSONResponse(content={"status": "started", "message": "Refresh job started."})
 
 @app.post("/control/pause")
-def pause_search():
+def pause_search(user=Depends(require_manager)):
     pause_event.set()
     with refresh_lock:
         REFRESH_STATE["status"] = "paused"
@@ -268,7 +843,7 @@ def pause_search():
     return JSONResponse(content={"status": "paused"})
 
 @app.post("/control/resume")
-def resume_search():
+def resume_search(user=Depends(require_manager)):
     pause_event.clear()
     with refresh_lock:
         REFRESH_STATE["status"] = "idle"
@@ -285,7 +860,7 @@ def refresh_status():
         return JSONResponse(content=dict(REFRESH_STATE))
 
 @app.get("/data/live_listings.json")
-def get_live_listings(keyword: str = SEARCH_KEYWORD, limit: int = MAX_LISTINGS):
+def get_live_listings():
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -304,8 +879,164 @@ def get_live_listings(keyword: str = SEARCH_KEYWORD, limit: int = MAX_LISTINGS):
 
     return JSONResponse(content={"error": "No cached actual data yet. Call /data/refresh."}, status_code=404)
 
+# ---------------------------------------------------------------- settings
+
+def _category_options():
+    """Category keys plus human labels for the settings form."""
+    return [{"key": k, "label": CATEGORY_LABELS[k]} for k in ALL_CATEGORIES]
+
+
+@app.get("/api/config")
+def api_get_config():
+    """Current config + cost estimate. `configured: false` when none has
+    been saved yet — the UI must show an empty form, never invented
+    defaults that would look like real targeting."""
+    try:
+        config = load_config()
+    except InvalidSearchConfigError as e:
+        return JSONResponse(content={
+            "configured": False,
+            "error": str(e),
+            "states": sorted(US_STATES.keys()),
+            "run_frequencies": list(RUN_FREQUENCIES),
+            "categories": _category_options(),
+            "default_cost_per_record": DEFAULT_COST_PER_RECORD,
+        })
+    return JSONResponse(content={
+        "configured": True,
+        "config": config.to_dict(),
+        "estimate": config.cost_estimate(),
+        "states": sorted(US_STATES.keys()),
+        "run_frequencies": list(RUN_FREQUENCIES),
+        "categories": _category_options(),
+        "default_cost_per_record": DEFAULT_COST_PER_RECORD,
+    })
+
+
+@app.post("/api/config")
+async def api_save_config(request: Request, user=Depends(require_admin)):
+    """Validate and persist. Invalid input never reaches disk, and the
+    error names the offending field."""
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(content={"ok": False, "error": "Request body was not valid JSON."}, status_code=400)
+    try:
+        config = save_config(payload, data_dir=DATA_DIR)
+    except InvalidSearchConfigError as e:
+        return JSONResponse(content={"ok": False, "error": str(e)}, status_code=400)
+    return JSONResponse(content={
+        "ok": True,
+        "config": config.to_dict(),
+        "estimate": config.cost_estimate(),
+    })
+
+
+@app.post("/api/config/estimate")
+async def api_estimate(request: Request):
+    """Live cost estimate for unsaved form values.
+
+    Validates first: an estimate computed from invalid targeting would be
+    a number that looks authoritative and means nothing.
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(content={"ok": False, "error": "Request body was not valid JSON."}, status_code=400)
+    try:
+        config = SearchConfig.validated(payload)
+    except InvalidSearchConfigError as e:
+        return JSONResponse(content={"ok": False, "error": str(e)}, status_code=400)
+    return JSONResponse(content={"ok": True, "estimate": config.cost_estimate()})
+
+
+@app.get("/api/premium")
+def api_premium():
+    """Current buyer's-premium terms, so the UI cannot drift from the
+    server-side calculation that feeds Odoo's expected_revenue."""
+    return JSONResponse(content={
+        "rate": configured_rate(),
+        "cap": configured_cap(),
+        "description": describe(),
+    })
+
+
+@app.get("/api/runs")
+def api_runs(user=Depends(require_manager)):
+    """Last run + recent history, including the four yield counts."""
+    last = last_run(data_dir=DATA_DIR)
+    payload = {"last_run": last, "recent": recent_runs(limit=10, data_dir=DATA_DIR)}
+    if last and last.get("fetched"):
+        try:
+            rate = load_config().cost_per_record
+        except InvalidSearchConfigError:
+            rate = DEFAULT_COST_PER_RECORD
+        spend = last["fetched"] * rate
+        usable = last.get("in_market", 0)
+        payload["last_run_cost"] = {
+            "spend": round(spend, 4),
+            "in_market": usable,
+            # The number that matters: they pay per fetched record but
+            # only in-market ones are usable.
+            "cost_per_usable_listing": round(spend / usable, 4) if usable else None,
+        }
+    with refresh_lock:
+        payload["refresh_state"] = dict(REFRESH_STATE)
+    return JSONResponse(content=payload)
+
+
+@app.get("/api/setup")
+def api_setup():
+    """Credential status for the Setup page.
+
+    RETURNS BOOLEANS AND GUIDANCE TEXT ONLY. No value from the
+    environment is read into this response — not in full, not truncated,
+    not masked. credentials.status() is written so that leaking one is
+    not possible from here; do not add a field that carries a value, and
+    do not add a "test the key" endpoint that echoes what it was given.
+    """
+    return JSONResponse(content=credentials.status())
+
+
+@app.get("/api/setup/odoo_stages")
+def api_setup_odoo_stages():
+    """List the crm.stage records on the configured Odoo instance.
+
+    This is the one place the operator can discover the id ODOO_STAGE_ID
+    needs, without leaving the app. It requires the four Odoo credentials
+    to already be present; when they are not, it says so rather than
+    returning an empty list, because "no stages" and "could not ask" are
+    different facts.
+
+    Read-only: search_read on crm.stage. It creates nothing.
+    """
+    result = OdooClient().verify_stage()
+    # verify_stage never raises and never returns a credential value.
+    return JSONResponse(content=result)
+
+
+@app.get("/setup", response_class=HTMLResponse)
+async def setup_page(user=Depends(require_admin)):
+    """Admin only. It lists every credential slot and reads crm.stage off
+    the live instance — configuration surface, not lead work."""
+    return HTMLResponse(content=_page(SETUP_HTML, user))
+
+
+@app.get("/settings", response_class=HTMLResponse)
+async def settings_page(user=Depends(require_admin)):
+    """ADMIN ONLY, and refused rather than hidden.
+
+    A non-admin who navigates here by URL gets 403. Not a redirect: a
+    redirect to login tells them the page exists and implies they merely
+    need to re-authenticate. Not a rendered page with greyed-out buttons
+    either — that is presentation, and the values would still be in the
+    HTML they were served.
+    """
+    return HTMLResponse(content=_page(SETTINGS_HTML, user))
+
+
 @app.get("/", response_class=HTMLResponse)
-async def dashboard():
+async def dashboard(user=Depends(require_user)):
     html_content = """
 <!DOCTYPE html>
 <html lang="en">
@@ -797,6 +1528,7 @@ async def dashboard():
             .drawer { width: 100%; padding: 16px; }
             .stats-grid { grid-template-columns: 1fr 1fr; }
         }
+    __IDENTITY_CSS__
     </style>
 </head>
 <body>
@@ -827,11 +1559,30 @@ async def dashboard():
             <button class="refresh-btn" onclick="refreshData()">
                 <i class="fas fa-sync-alt" id="refreshIcon"></i> REFRESH
             </button>
+            __ADMIN_NAV__
+            __IDENTITY__
         </div>
     </div>
 </div>
 
 <div class="container">
+    <!-- first-run: no search config saved yet. Not an error state — the
+         system is working as designed, it just has not been told what to
+         look for. -->
+    <div id="setupNotice" style="display:none; background:#f7f0d8; border:1px solid #d9c98a;
+         border-radius:4px; padding:20px 22px; margin-bottom:20px;">
+        <div style="font-family:'Bebas Neue',sans-serif; font-size:22px; letter-spacing:.04em;
+             color:#6b5a1e; margin-bottom:8px;">Set up your search</div>
+        <div style="font-size:14px; color:#5d5647; line-height:1.6; margin-bottom:14px;">
+            This system has not been told what to look for yet, so it has not run any scans.
+            Choose your search area, keywords and price range, and it will start finding listings.
+            <br><br>
+            Nothing is pre-filled on purpose &mdash; a search nobody chose would look exactly
+            like one you did.
+        </div>
+        __SETUP_CTA__
+    </div>
+
     <!-- stats -->
     <div class="stats-grid" id="statsGrid"></div>
 
@@ -860,8 +1611,8 @@ async def dashboard():
             <div>ID</div>
             <div>EQUIPMENT</div>
             <div>LISTED</div>
-            <div>IRONVALUE</div>
-            <div>DELTA</div>
+            <div>EST. PREMIUM</div>
+            <div>CATEGORY</div>
             <div>SCORE</div>
             <div>STATUS</div>
         </div>
@@ -892,7 +1643,7 @@ async def dashboard():
 
 <script>
 // ----- BRAND COLORS -----
-// Keys are the canonical brand names the backend parser/valuation emit,
+// Keys are the canonical brand names the backend parser emits,
 // so the color/label the UI shows always matches the brand actually used
 // to value the machine.
 const BRANDS = {
@@ -914,11 +1665,21 @@ const BRANDS = {
     "Deutz-Fahr": "#2F6F2F"
 };
 
-// Read the brand off the stored valuation (which is what scoring used),
+// Read the brand parsed from the listing's own title/description.
 // instead of re-guessing from the title with substring matching. Returns
-// null when no brand was identified (valuation is null / has no make).
+// null when no brand could be identified in the seller's text.
+// Buyer's premium, mirroring premium.py: a percentage of the asking
+// price, capped. Terms are surfaced by /api/premium so this cannot drift
+// from the server-side calculation used for Odoo's expected_revenue.
+let PREMIUM_TERMS = {rate: 0.05, cap: 7500};
+function premiumOf(price) {
+    if (!price || price <= 0) return null;   // unknown, not zero
+    const p = price * PREMIUM_TERMS.rate;
+    return PREMIUM_TERMS.cap ? Math.min(p, PREMIUM_TERMS.cap) : p;
+}
+
 function brandOf(l) {
-    return (l && l.valuation && l.valuation.make) ? l.valuation.make : null;
+    return (l && l.make) ? l.make : null;
 }
 
 // ----- HELPER FUNCTIONS -----
@@ -1038,10 +1799,12 @@ function renderTable() {
         const brand = brandOf(l) || 'Unknown';
         const brandColor = BRANDS[brand] || '#8c8672';
         const price = l.price || 0;
-        const valuation = l.valuation?.value || 0;
-        const delta = valuation ? Math.round(((valuation - price) / valuation) * 100) : null;
-        const deltaClass = (delta !== null && delta > 0) ? 'positive' : 'negative';
-        const deltaDisplay = delta !== null ? (delta > 0 ? '-' : '+') + Math.abs(delta) + '%' : '—';
+        // Estimated buyer's premium on the SELLER'S asking price, capped.
+        // The old columns showed an internally-invented market value and a
+        // "delta" against it; both have been removed along with the model
+        // that produced them.
+        const premium = premiumOf(price);
+        const category = l.equipment_category || '—';
         const activeStatus = l.active !== false ? 'active' : 'inactive';
         const statusLabel = l.active !== false ? 'ACTIVE' : 'INACTIVE';
         const firstSeen = l.first_seen;
@@ -1060,8 +1823,8 @@ function renderTable() {
                 </div>
             </div>
             <div class="price-col">${currency(price)}</div>
-            <div class="value-col">${currency(valuation)}</div>
-            <div class="delta-col ${deltaClass}">${deltaDisplay}</div>
+            <div class="value-col">${premium === null ? '—' : currency(premium)}</div>
+            <div class="delta-col">${category}</div>
             <div>${renderGauge(l.score || 0)}</div>
             <div><span class="status-badge ${activeStatus}">${statusLabel}</span></div>
         </div>
@@ -1111,10 +1874,13 @@ function openDrawer(id) {
             <div style="flex:1;">
                 <div style="display:flex;justify-content:space-between;font-size:11.5px;color:#8c8672;">
                     <span>LISTED ${currency(l.price)}</span>
-                    <span>VALUE ${currency(l.valuation?.value)}</span>
+                    <span>EST. PREMIUM ${premiumOf(l.price) === null ? '—' : currency(premiumOf(l.price))}</span>
                 </div>
                 <div style="height:8px;background:#eee9db;border-radius:2px;margin-top:5px;position:relative;">
-                    <div style="position:absolute;left:0;top:0;bottom:0;width:${Math.min(100, ((l.price||0)/(l.valuation?.value||1))*100)}%;background:#2f5d34;border-radius:2px;"></div>
+                    <div style="position:absolute;left:0;top:0;bottom:0;width:${premiumOf(l.price) === null ? 0 : Math.min(100, (premiumOf(l.price)/(PREMIUM_TERMS.cap||premiumOf(l.price)))*100)}%;background:#2f5d34;border-radius:2px;"></div>
+                </div>
+                <div style="font-size:10.5px;color:#8c8672;margin-top:4px;">
+                    Estimate from the seller's asking price at ${(PREMIUM_TERMS.rate*100).toFixed(1)}%${PREMIUM_TERMS.cap ? ', capped at ' + currency(PREMIUM_TERMS.cap) : ''} — not a sale forecast.
                 </div>
             </div>
         </div>
@@ -1188,7 +1954,36 @@ function copyText(text) {
 }
 
 // ----- LOAD / REFRESH -----
+async function checkConfigured() {
+    // An unconfigured install is a setup step, not a failure. Show the
+    // setup panel and suppress the error-shaped messaging entirely.
+    try {
+        const resp = await fetch('/api/config');
+        const d = await resp.json();
+        const notice = document.getElementById('setupNotice');
+        notice.style.display = d.configured ? 'none' : 'block';
+        return d.configured;
+    } catch (e) {
+        return true;  // can't tell — don't show a misleading setup prompt
+    }
+}
+
+async function loadPremiumTerms() {
+    try {
+        const r = await fetch('/api/premium');
+        const d = await r.json();
+        PREMIUM_TERMS = {rate: d.rate, cap: d.cap};
+    } catch (e) { /* keep the built-in default */ }
+}
+
 async function loadData() {
+    const configured = await checkConfigured();
+    if (!configured) {
+        setStatus('Not configured yet — open Settings to choose what to search for.');
+        renderStats();
+        renderTable();
+        return;
+    }
     try {
         const resp = await fetch('/data/listings.json');
         const data = await resp.json();
@@ -1319,7 +2114,7 @@ async function updateStatusBadge() {
 }
 
 // ----- INIT -----
-window.onload = () => { loadData(); checkPauseState(); updateStatusBadge(); };
+window.onload = () => { loadPremiumTerms().then(loadData); checkPauseState(); updateStatusBadge(); };
 // auto-poll every 15 seconds
 setInterval(loadData, 15000);
 setInterval(updateStatusBadge, 15000);
@@ -1327,10 +2122,49 @@ setInterval(updateStatusBadge, 15000);
 </body>
 </html>
     """
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(content=_page(html_content, user))
 
 @app.on_event("startup")
 async def startup_event():
+    """Check credentials before anything can spend money.
+
+    WHY THE SERVER STILL STARTS WHEN A CREDENTIAL IS MISSING: the Setup
+    page is the diagnostic, and a server that refuses to bind is a server
+    that cannot tell you what is wrong. So the process starts, /setup is
+    reachable, and the thing that would cost money — the background
+    refresh — is NOT started. It is not a degraded scan; it is no scan.
+
+    The scan path is gated independently in _fetch_and_store(), so this
+    is defence in depth rather than the only check: "Run now" fails with
+    the same named-key error even if this hook were ever bypassed.
+    """
+    snapshot = credentials.status()
+    for line in credentials.report_lines():
+        print(f"[Dashboard] {line}")
+
+    if not snapshot["ok"]:
+        banner = "=" * 68
+        print(f"\n{banner}")
+        print("  NOT CONFIGURED — SCANNING IS DISABLED")
+        print(banner)
+        for problem in snapshot["problems"]:
+            print(f"  * {problem['message']}")
+        print(banner)
+        print("  Fill these in in .env, then restart. The Setup page at")
+        print("  The Setup page (/setup) shows the same list.")
+        print(f"{banner}\n")
+        with refresh_lock:
+            REFRESH_STATE.update({
+                "status": "error",
+                "message": (
+                    "Scanning disabled — missing credentials: "
+                    + ", ".join(p["key"] for p in snapshot["problems"])
+                    + ". See the Setup page."
+                ),
+                "last_error": "credentials",
+            })
+        return
+
     print("[Dashboard] Application startup hook: starting background refresh scheduler...")
     _start_background_refresh()
 
@@ -1339,19 +2173,70 @@ async def shutdown_event():
     print("[Dashboard] Application shutdown hook: stopping background refresh scheduler...")
     refresh_event.set()
 
+# Bind address and port. Defaults suit a laptop; both are settable so the
+# app can sit behind a reverse proxy, in a container, or on a host where
+# 8000 is taken — none of which should require a code edit.
+#
+# HOST defaults to 0.0.0.0 because the common deployment is a small server
+# other people on the network reach. That is only safe because every route
+# is behind a login (auth.py). Set TT_HOST=127.0.0.1 to bind loopback only.
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8000
+
+
+def _server_config():
+    host = settings.get("TT_HOST", DEFAULT_HOST)
+    raw_port = settings.get("TT_PORT", str(DEFAULT_PORT))
+    try:
+        port = int(str(raw_port).strip())
+    except (TypeError, ValueError):
+        raise SystemExit(
+            f"TT_PORT must be a number, got {raw_port!r}. Unset it to use "
+            f"{DEFAULT_PORT}.")
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"TT_PORT must be between 1 and 65535, got {port}.")
+    return host, port
+
+
+def _should_open_browser() -> bool:
+    """Whether to launch a browser at startup.
+
+    Off on a headless machine. `webbrowser.open` on a server with no
+    display writes noise to stderr or blocks on a text-mode browser, and
+    the person starting it over SSH did not want a browser anyway.
+    Explicit TT_OPEN_BROWSER wins either way.
+    """
+    explicit = settings.get("TT_OPEN_BROWSER")
+    if explicit is not None:
+        return str(explicit).strip().lower() in ("1", "true", "yes")
+    if os.name == "posix" and sys.platform != "darwin":
+        # Linux without a display server: no browser to open.
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
 def start_server():
+    host, port = _server_config()
+    shown = "localhost" if host in ("0.0.0.0", "127.0.0.1", "::") else host
+    url = f"http://{shown}:{port}"
+
     print("=" * 50)
     print("  Tractor Tuesday Dashboard")
     print("=" * 50)
-    print("Starting at http://localhost:8000")
+    print(f"Starting at {url}")
+    if host == DEFAULT_HOST:
+        print("  (bound on all interfaces; set TT_HOST=127.0.0.1 for "
+              "loopback only)")
     print(f"Background Bright Data refresh every {REFRESH_INTERVAL_MINUTES} minutes")
-    print("Close this window to stop the app.")
+    print("Press Ctrl-C to stop.")
     print()
-    # Open the dashboard in the default browser shortly after the server
-    # binds, so double-clicking the .exe feels like launching an app
-    # instead of a server you have to know to browse to manually.
-    threading.Timer(1.5, lambda: webbrowser.open("http://localhost:8000")).start()
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+    if _should_open_browser():
+        # Convenience on a desktop: the person who double-clicked an app
+        # icon expects a window, not a URL to type.
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+
+    uvicorn.run(app, host=host, port=port)
 
 if __name__ == "__main__":
     start_server()

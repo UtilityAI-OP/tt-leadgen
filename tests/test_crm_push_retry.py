@@ -27,6 +27,7 @@ def make_client(tmp_path, responder):
     client = OdooClient(
         odoo_url="https://odoo.invalid", db="testdb", username="tester",
         api_key="test-key-not-a-real-secret", timeout=5,
+        stage_id=1,   # required: see OdooClient.assert_stage_ok
     )
     client.export_file = str(tmp_path / "odoo_export.json")
     client._transport_for = lambda url: FakeTransport(responder)
