@@ -191,9 +191,14 @@ def test_no_module_hardcodes_a_url_users_are_told_to_visit():
 
 def test_no_shell_invocation_in_application_code():
     """A shell call is the usual way platform assumptions creep in
-    (`open`, `pbcopy`, `/bin/sh`). frontend_audit's `node --check` is a
-    developer tool, not application code, and is exempt."""
-    exempt = {"frontend_audit.py"}
+    (`open`, `pbcopy`, `/bin/sh`).
+
+    Two developer tools are exempt because they are not application code
+    and are never invoked by a scan: frontend_audit's `node --check`, and
+    repo_audit's `git`. Both shell out to a named executable with an
+    argument list — no `shell=True`, no interpolation — which is the
+    portable form."""
+    exempt = {"frontend_audit.py", "repo_audit.py"}
     findings = []
     for path in source_files(include_tests=False):
         if os.path.basename(path) in exempt:
