@@ -17,6 +17,31 @@ number the system produces.
 
 ---
 
+## 0. Scope and ownership
+
+This software was commissioned as **work for hire**. All rights are assigned to
+the client on delivery; the author retains no licence-back and no residual claim.
+See `LICENSE`.
+
+The signed contract covered lead sourcing: scrape, filter, score, draft, alert,
+push to CRM. Two further features were requested after signing and **delivered at
+no additional charge**, recorded here so the distinction is legible to whoever
+inherits this:
+
+| Addition | Requested | Covered in |
+|---|---|---|
+| Authentication and per-user contact attribution | 2026-08-01 | Section 8 |
+| Account requests, three roles, admin-configurable settings | 2026-08-02 | Sections 7.2, 8 |
+
+**This document is the canonical reference.** `docs/HANDOVER.md` is an earlier,
+longer draft of the same material kept for its working notes; where the two
+disagree, this one is correct. `docs/CLICK_TEST.md` and
+`docs/DELIVERY_READINESS.md` are companions rather than alternatives — a manual
+browser checklist and a point-in-time statement of what had and had not been
+exercised.
+
+---
+
 ## 1. What this is
 
 ### 1.1 The problem
@@ -489,10 +514,22 @@ which is a different fact from zero.
 
 ### 5.11 Evidence summary
 
-Every **Measured** row is pinned by a test: `test_search_config.py` for the input
-schema and seeding claims, `test_in_market.py` for the geographic ones,
-`test_content_filters.py` and `test_equipment_category.py` for keyword and
-category findings.
+**What "Measured" means here, precisely.** Each of these was observed against the
+live provider on the date given. The observations themselves are **not
+reproducible from this repository**: the raw snapshots are not committed (`data/`
+is gitignored, and the snapshots are scraped listing data rather than source).
+You cannot re-derive these numbers — you can only re-run the experiments.
+
+**What the tests do and do not do.** `test_search_config.py`,
+`test_in_market.py`, `test_content_filters.py` and `test_equipment_category.py`
+assert that these findings remain *stated* in the code — that the error message a
+user sees still explains the 431-listing result, that the module docstring still
+records 10/18, and that the guards derived from them still reject what they
+should. They **do not verify the measurements**, which would require the provider.
+
+That distinction matters: the tests stop the reasoning being deleted by someone
+who does not know why it is there. They are not evidence that the numbers are
+right. The evidence is the dates and snapshot ids below, and your own re-run.
 
 | Claim | Status | What would settle it |
 |---|---|---|
@@ -762,7 +799,44 @@ the Telegram alert, the CRM routing and the dashboard's working list. One
 predicate rather than three conditions, because three conditions drift. **DEAD and
 RESPONDED suppress too**, not just CONTACTED.
 
-### 8.3 Roles
+### 8.3 Record shape, and tracing a CRM record back to code
+
+Every listing in `data/listings.json` carries provider fields verbatim (`title`,
+`price`, `location`, `description`, `url`, `is_sold`, `condition`, `brand`,
+`currency`, `source_timestamp`), and our own bookkeeping alongside: `first_seen`,
+`last_seen`, `price_history` (append-only; the first entry has `old_price: null`),
+`absent_count`, `active`, `make`/`model`/`hours`/`year` parsed from the seller's
+own text, `equipment_category`, `score`, `score_reasons`, the alert and push
+stamps, the suppression stamps, and `contact_status` / `contact_history`.
+
+**No estimated market value is stored anywhere.** That field and the model behind
+it were deleted, not renamed (6.2).
+
+Every opportunity this system creates carries, in its description:
+
+```
+Created by: Tractor Tuesday Marketplace Scanner — <origin>
+Created at: <ISO timestamp>
+```
+
+`origin` identifies the code path — `crm_routing.push_to_crm/<entry point>` — and
+`referred` carries the marketplace listing id as a queryable handle back to the
+source.
+
+**To trace any CRM record to the code that made it:** read *Created by* for the
+origin, read *Marketplace listing id*, find that id in `listings.json`, and
+confirm its `crm_record_id` matches the Odoo record. The loop closes in both
+directions.
+
+A record stamped `UNATTRIBUTED-direct-call` was created by something calling
+`OdooClient.push_lead()` directly, bypassing `crm_routing`. That stamp is
+deliberately ugly so it is obvious in the CRM and greppable in the export. It
+exists because of a real incident: an ad-hoc script created a record with a
+hand-written cash-offer draft and `outreach_status="contacted"`, and nothing on
+the record said where it came from. **A write with no provenance is a write
+nobody can audit.**
+
+### 8.4 Roles
 
 | Capability | rep | manager | admin |
 |---|:--:|:--:|:--:|
@@ -795,7 +869,7 @@ Three enforcement properties:
 3. **The role is read from the store on every request**, never cached in the
    session, so a demotion takes effect on the very next request.
 
-### 8.4 Authentication
+### 8.5 Authentication
 
 Server-side opaque sessions: a 256-bit random token in an `HttpOnly; SameSite=Lax`
 cookie, with the record on disk. **Not** signed cookies, for one decisive reason —
@@ -813,7 +887,7 @@ is protected until someone consciously exempts it.
 contact record references a user id. The last active admin cannot be deactivated
 or demoted.
 
-### 8.5 Account requests
+### 8.6 Account requests
 
 A public form queues a request. **A pending request grants nothing** — no session,
 no partial view. An admin approves (assigning the role; the requester has no way
@@ -1174,11 +1248,15 @@ The evidence is in the repository, not recollection: a fresh install contains no
 three files any real scan writes. Every claim about what a real scan produces is
 inference from fixtures and from pre-fix data.
 
-The system is **structurally complete and internally verified**: 796 tests,
-including an end-to-end walk through the real production path, a static audit of
-every page, and a live-HTTP exercise of every route and form. It is **not
-operationally proven.** The gap is not defects; it is that the accounts needed to
-prove it were not available.
+The system is **structurally complete and internally verified**: the suite (806
+tests as of 2026-08-01 — run `python -m pytest -q` for the current figure)
+includes an end-to-end walk through the real production path, a static audit of
+every page, and a live-HTTP exercise of every route and form.
+
+It is **not operationally proven.** The gap is not defects; it is that the
+accounts needed to prove it were not available. Read that sentence as the
+limitation it is: a system can pass every test it has and still be wrong about
+the world, and this one has never met the world under corrected targeting.
 
 ### 13.2 The Hastings A/B is the first thing to run
 

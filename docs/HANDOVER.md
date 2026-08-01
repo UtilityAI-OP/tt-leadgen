@@ -1,3 +1,11 @@
+> **This is an earlier draft. The canonical handover document is
+> [`HANDOVER_SOURCE.md`](HANDOVER_SOURCE.md).**
+>
+> Both cover the same system. This one is longer and retains working notes that
+> did not survive the edit; where the two disagree, `HANDOVER_SOURCE.md` is
+> correct. It is kept because some of the reasoning here is recorded at more
+> length, not because it is more current.
+
 # Tractor Tuesday Marketplace Scanner — Engineering Handover
 
 **Audience.** An engineer who has never seen this codebase and will maintain it
