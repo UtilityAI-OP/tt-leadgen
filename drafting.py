@@ -6,7 +6,7 @@ WHAT THIS PRODUCES
 A short opening message to a private seller, proposing that they CONSIGN
 their machine to the client's auction. One per qualified listing, drafted
 for a human to read, edit and send by hand. There is no send path here and
-none should be added — see docs/HANDOVER.md section 11.5.
+none should be added — see docs/HANDOVER_SOURCE.md section 12.5.
 
 WHAT REPLACED WHAT
 ------------------

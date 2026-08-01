@@ -68,7 +68,7 @@ from typing import Any, Optional
 # (python verification.py yield), look at the score distribution of real
 # qualifying listings and re-set this deliberately. Record the run_id you
 # calibrated against, right here, replacing this comment. See
-# docs/HANDOVER.md section 12.
+# docs/HANDOVER_SOURCE.md section 13.3.
 #
 # Pinned by tests/test_score_threshold.py, which asserts this comment
 # still says it is provisional — so the number cannot quietly harden into

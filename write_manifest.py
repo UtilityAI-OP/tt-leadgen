@@ -235,7 +235,7 @@ def render(report: Dict) -> str:
         add(f"  Estimated cost .... ${scan['cost_per_scan_estimate']}"
             + ("" if scan["cost_rate_confirmed"] else "   *** RATE UNCONFIRMED ***"))
         add(f"  Score threshold ... {scan['score_threshold']} "
-            "(provisional — see HANDOVER 12.0)")
+            "(provisional — see HANDOVER_SOURCE 13.3)")
         add(f"  Premium terms ..... {scan['premium_terms']}")
         if scan["seed_states_outside_market"]:
             add(f"  ⚠️  Seeds in states the filter will discard: "

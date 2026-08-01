@@ -11,7 +11,7 @@ time, and can be judged by the person making it.
     buyers_premium_cap    commercial terms; feeds expected_revenue
     score_threshold       the qualification bar
 
-NOT here, and the reasoning is in docs/HANDOVER.md section 4.4:
+NOT here, and the reasoning is in docs/HANDOVER_SOURCE.md section 12.8:
 
     scoring weights (60/30/10) and bonus values
         A MODEL, not a setting. An admin moving value from 60 to 75
@@ -49,7 +49,7 @@ EVERY CHANGE IS RECORDED
 `data/config_audit.json` keeps who, when, old value, new value and — for
 the threshold — a required reason. The threshold is the one number whose
 provenance is already known to be shaky (it was calibrated against the
-wrong market; see HANDOVER 12.0), so a change to it that nobody can
+wrong market; see HANDOVER_SOURCE 13.3), so a change to it that nobody can
 reconstruct is exactly what must not happen.
 
 See tests/test_admin_config.py.

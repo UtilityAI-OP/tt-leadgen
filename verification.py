@@ -135,7 +135,7 @@ def plan_ab() -> Dict:
         "requests": 2,
         "max_records": 2 * AB_LIMIT,
         "decides": (
-            "HANDOVER section 5.2, currently the top Unverified claim in "
+            "HANDOVER_SOURCE section 5.2, the top Unverified claim in "
             "the system. Every multi-state configuration depends on it."
         ),
     }
@@ -225,7 +225,7 @@ def _ab_verdict(arms: Dict) -> Dict:
             f"Target-state share {bare:.0%} bare vs {qualified:.0%} qualified "
             f"({delta:+.0%}). The state qualifier "
             + ("materially improves" if delta > 0 else "does NOT improve")
-            + " seed resolution. Update HANDOVER section 5.2 from Unverified "
+            + " seed resolution. Update HANDOVER_SOURCE section 5.2 from Unverified "
               "to Measured, with this run_id as the citation."),
     }
 

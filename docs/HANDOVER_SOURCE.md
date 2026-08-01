@@ -33,12 +33,18 @@ inherits this:
 | Authentication and per-user contact attribution | 2026-08-01 | Section 8 |
 | Account requests, three roles, admin-configurable settings | 2026-08-02 | Sections 7.2, 8 |
 
-**This document is the canonical reference.** `docs/HANDOVER.md` is an earlier,
-longer draft of the same material kept for its working notes; where the two
-disagree, this one is correct. `docs/CLICK_TEST.md` and
-`docs/DELIVERY_READINESS.md` are companions rather than alternatives — a manual
-browser checklist and a point-in-time statement of what had and had not been
-exercised.
+**This document is the single handover reference.** An earlier, longer draft of
+the same material existed and was deleted rather than kept with a banner on it —
+two documents claiming to be the handover is exactly the drift this system is
+built to avoid, and it remains in git history if the working notes are ever
+wanted.
+
+Two companions, neither an alternative to this one:
+
+| Document | Purpose |
+|---|---|
+| `docs/CLICK_TEST.md` | Manual browser checklist. Covers what automated tests cannot: layout, clicking, and JavaScript actually executing |
+| `docs/DELIVERY_READINESS.md` | A point-in-time statement of what had and had not been exercised at handover |
 
 ---
 
@@ -204,8 +210,8 @@ required credential is missing (4.5).
 - Accounts you own and pay for (4.2).
 
 ```bash
-git clone <your fork>
-cd tractor-tuesday
+git clone https://github.com/UtilityAI-OP/tt-leadgen.git
+cd tt-leadgen                      # or whatever you named the directory
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt

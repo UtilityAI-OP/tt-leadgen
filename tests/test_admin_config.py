@@ -135,7 +135,7 @@ def test_an_unknown_field_is_refused(store, admin):
 
 def test_scoring_weights_are_not_editable_at_all(store):
     """Not 'refused with a nice message' — ABSENT. Weights are a model,
-    not a setting; see the module docstring and HANDOVER 4.4."""
+    not a setting; see the module docstring and HANDOVER_SOURCE 12.8."""
     for banned in ("w_value", "weights", "bonus", "enable_stale_aging",
                    "session_max_age", "openai_model", "http_timeout"):
         assert banned not in FIELDS

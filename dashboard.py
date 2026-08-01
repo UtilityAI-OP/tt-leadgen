@@ -88,7 +88,7 @@ admin_config.set_store(_admin_config)
 # control, and hiding the link stops a rep clicking something that will
 # only reject them.
 # Shown beside the score-threshold field. The number is provisional and
-# calibrated against pre-fix data (config.SCORE_THRESHOLD, HANDOVER 12.0).
+# calibrated against pre-fix data (config.SCORE_THRESHOLD, HANDOVER_SOURCE 13.3).
 # Shipping the field WITHOUT this would let an admin change it unaware;
 # shipping the warning without the audit log would mean nobody could
 # reconstruct why it changed. Neither ships alone.

@@ -9,7 +9,7 @@ Real path: Odoo's standard external XML-RPC API. Authenticate against
 Verified against a QA instance (Odoo 18.0-20260513) on 2026-07-24. The
 instance hostname, database and record ids are deliberately absent from
 this file — they are per-install and are read from the environment; see
-.env.example and docs/HANDOVER.md section 3.5. Findings that shaped the
+.env.example and docs/HANDOVER_SOURCE.md section 4.3. Findings that shaped the
 mapping:
   - crm.lead required fields are only `name` (char) and `type`
     (selection). No custom/x_ fields exist on that instance.
@@ -408,7 +408,7 @@ class OdooClient:
                 # records are created fine over XML-RPC but are invisible
                 # in the CRM UI. Verified against Odoo 18.0. Check the
                 # same setting on your own instance before changing this
-                # — see docs/HANDOVER.md section 3.5.
+                # — see docs/HANDOVER_SOURCE.md section 4.3.
                 "type": "opportunity",
                 "description": self._build_description_html(lead),
             }

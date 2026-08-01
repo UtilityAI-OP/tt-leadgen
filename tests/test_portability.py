@@ -575,3 +575,65 @@ def test_a_clean_checkout_starts_and_reports_what_is_missing(tmp_path):
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:      # pragma: no cover
                 process.kill()
+
+
+# =====================================================================
+# 8. Documentation references must resolve
+#
+# Deleting docs/HANDOVER.md left five source files pointing at a document
+# that no longer existed, with section numbers from a different
+# numbering. A comment that sends an engineer to a missing file is worse
+# than no comment: it costs them the time to go looking.
+# =====================================================================
+
+DOC_REFERENCE_RE = re.compile(r"docs/([A-Za-z_]+\.md)")
+SECTION_REFERENCE_RE = re.compile(
+    r"HANDOVER_SOURCE(?:\.md)?[, ]+(?:section |§)?(\d+(?:\.\d+)?)")
+
+
+def test_every_referenced_document_exists():
+    """Any `docs/X.md` named in source or prose must be on disk."""
+    findings = []
+    for path in source_files((".py", ".md", ".txt", ".example")):
+        if os.path.basename(path) == "test_portability.py":
+            continue      # this file names the documents it forbids
+        for number, line in enumerate(read(path).splitlines(), start=1):
+            for name in DOC_REFERENCE_RE.findall(line):
+                if not os.path.exists(os.path.join(REPO, "docs", name)):
+                    findings.append(f"{rel(path)}:{number} -> docs/{name}")
+    assert findings == [], (
+        "references to documents that do not exist:\n" + "\n".join(findings))
+
+
+def test_every_referenced_handover_section_exists():
+    """A pointer to 'section 12.0' that no longer exists is a pointer to
+    nothing. Section numbers changed when the two handover documents were
+    consolidated, and the references had to be re-mapped by hand."""
+    source_doc = os.path.join(REPO, "docs", "HANDOVER_SOURCE.md")
+    if not os.path.exists(source_doc):
+        pytest.skip("HANDOVER_SOURCE.md is absent")
+    text = read(source_doc)
+    headings = set(re.findall(r"^#{2,3} (\d+(?:\.\d+)?)", text, re.M))
+
+    findings = []
+    for path in source_files((".py", ".md", ".txt", ".example")):
+        if os.path.basename(path) == "test_portability.py":
+            continue
+        for number, line in enumerate(read(path).splitlines(), start=1):
+            for section in SECTION_REFERENCE_RE.findall(line):
+                if section not in headings:
+                    findings.append(
+                        f"{rel(path)}:{number} -> section {section} "
+                        "(no such heading)")
+    assert findings == [], (
+        "references to handover sections that do not exist:\n"
+        + "\n".join(findings))
+
+
+def test_the_superseded_handover_is_gone_not_merely_marked():
+    """Two documents claiming to be the handover is the drift this
+    project keeps fighting, and a banner is weaker than deletion. The
+    content remains in git history."""
+    assert not os.path.exists(os.path.join(REPO, "docs", "HANDOVER.md")), (
+        "docs/HANDOVER.md is back. If it is genuinely needed, give it a "
+        "name that does not claim to be the handover.")

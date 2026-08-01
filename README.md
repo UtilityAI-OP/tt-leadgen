@@ -16,8 +16,8 @@ Read section 5 (provider behaviour) before changing anything about targeting.
 ## Setup
 
 ```bash
-git clone <your fork>
-cd tractor-tuesday
+git clone https://github.com/UtilityAI-OP/tt-leadgen.git
+cd tt-leadgen                      # or whatever you named the directory
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
