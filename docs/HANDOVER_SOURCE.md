@@ -126,6 +126,7 @@ reintroduce a second path.
 | `verification.py` | The three queued verification experiments |
 | `write_manifest.py` | Reports exactly what a live scan would write, and where. Read-only |
 | `frontend_audit.py` | Static audit of every page's HTML and JavaScript |
+| `repo_audit.py` | Does the repository contain the system? Run before any delivery (4.8) |
 | `archive_legacy.py` | One-off: stamps pre-fix listings as superseded and suppressed |
 | `paths.py`, `filelock_compat.py`, `exceptions.py` | Path resolution, cross-platform locking, shared exception types |
 
@@ -289,6 +290,7 @@ Optional deployment settings: `TT_HOST` (default `0.0.0.0`), `TT_PORT` (default
 | Credentials | `python main.py --check` | "Every required credential is present" |
 | Tests | `python -m pytest -q` | All pass. No network required |
 | Front end | `python frontend_audit.py` | No findings |
+| **The repository itself** | `python repo_audit.py` | No findings. **Run this before any delivery** — see 4.8 |
 | What a scan would write | `python write_manifest.py` | Names your Odoo instance and every field. Read-only |
 | Provider reachable | Dashboard → Run now | A snapshot id, then a record count |
 | Geography | Run stats | `in_market` a meaningful fraction of `fetched` (section 10) |
@@ -306,6 +308,35 @@ Optional deployment settings: `TT_HOST` (default `0.0.0.0`), `TT_PORT` (default
   out with no error. **Set it at the reverse proxy when serving over HTTPS.**
 - **No credential is ever logged.** The provider's `Authorization` header is
   never printed and the dataset id is redacted from request logging.
+
+### 4.8 Before you deliver a change: `repo_audit.py`
+
+```bash
+python repo_audit.py        # exits non-zero on any finding
+```
+
+The test suite runs against the **working tree**. Nothing about a green suite
+tells you what a `git clone` contains, and the two can differ completely.
+
+They did here. On 2026-08-01 this repository tracked 35 files; twenty-three
+modules, the whole of `docs/` and twenty-one test files existed only in one
+working tree. A clone therefore produced the **pre-fix** system — with
+`SEARCH_CITY = "Nebraska"`, no authentication, no in-market filter, no
+suppression stamps, and a resurrected `ironvalue_client.py` drafting fabricated
+appraisals under a third party's trademark.
+
+**And it imported cleanly and ran.** A clone that fails announces itself. That
+one would not have.
+
+The trap is symmetric and both halves are checked:
+
+| Direction | Failure | Consequence |
+|---|---|---|
+| **Forward** | A file on disk, not in the index | Their clone does not have it |
+| **Backward** | A file in the index, not on disk | Their clone **resurrects** it |
+
+`tests/test_repo_audit.py` runs the same checks in CI, and additionally proves
+the audit catches each failure rather than passing because it matches nothing.
 
 ---
 

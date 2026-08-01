@@ -51,6 +51,7 @@ refuses to run. That is deliberate (section 12).
 | `python write_manifest.py` | **What a live scan would write, and where.** Read-only |
 | `python verification.py ab --dry-run` | Plan the Hastings A/B without spending |
 | `python frontend_audit.py` | Static audit of every page's HTML and JavaScript |
+| `python repo_audit.py` | **Run before any delivery.** Does the repository contain the system? |
 | `python -m pytest -q` | The test suite. No network access required |
 
 ## Configuration
@@ -70,6 +71,18 @@ Optional deployment settings: `TT_HOST` (default `0.0.0.0`), `TT_PORT`
    user that would be written to, and every field of the record created.
 2. `python verification.py ab` — the Hastings A/B. **The top unverified claim
    in the system.** Run it first.
+
+## Before delivering a change
+
+```bash
+python repo_audit.py       # exits non-zero on any finding
+```
+
+The test suite runs against your **working tree**. Nothing about a green suite
+tells you what a `git clone` contains. This asks the other question, in both
+directions: is anything on disk missing from the repository (their clone would
+lack it), and is anything in the repository missing from disk (their clone would
+*resurrect* it). Both have happened here — see `repo_audit.py` for the specifics.
 
 ## Licence
 

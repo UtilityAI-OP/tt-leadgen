@@ -1,0 +1,123 @@
+"""
+The guard against the worst thing found on this project.
+
+The test suite runs against the WORKING TREE. Nothing about a green suite
+tells you what a clone contains — which is how 23 modules, all of `docs/`
+and 21 test files came to exist only on one laptop while the repository
+still held the pre-fix system, and still imported cleanly.
+
+`repo_audit.py` answers the different question: does the repository
+contain the system? These tests make it run in CI as well as by hand.
+"""
+import os
+import subprocess
+import sys
+
+import pytest
+
+import repo_audit
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope="module")
+def findings():
+    if not repo_audit.is_git_repository():
+        pytest.skip("not a git repository")
+    return repo_audit.audit()
+
+
+def _by_kind(findings, kind):
+    return [f for f in findings if f.kind == kind]
+
+
+# --- the two halves of the trap ---------------------------------------
+
+def test_no_source_file_is_missing_from_the_repository(findings):
+    """FORWARD: a file on disk but not in the index is a file their clone
+    does not get. This is what actually happened."""
+    untracked = _by_kind(findings, "UNTRACKED")
+    assert untracked == [], (
+        "these exist here but NOT in the repository, so a clone would not "
+        "have them:\n" + "\n".join(f"  {f.path}" for f in untracked))
+
+
+def test_no_deleted_file_is_still_in_the_repository(findings):
+    """BACKWARD: a file in the index but not on disk comes BACK on clone.
+    ironvalue_client.py — the fabricated-valuation model — survived its
+    own deletion this way."""
+    resurrected = _by_kind(findings, "RESURRECTED")
+    assert resurrected == [], (
+        "these are deleted here but still in the repository, so a clone "
+        "would resurrect them:\n" + "\n".join(f"  {f.path}" for f in resurrected))
+
+
+def test_no_secret_or_local_state_is_tracked(findings):
+    leaked = _by_kind(findings, "SECRET-OR-STATE")
+    assert leaked == [], "\n".join(f"  {f.path}" for f in leaked)
+
+
+# --- the audit is trustworthy -----------------------------------------
+
+def test_it_reports_a_module_that_is_not_tracked(tmp_path, monkeypatch):
+    """Prove the check catches the real failure, rather than passing
+    because it matches nothing."""
+    monkeypatch.setattr(repo_audit, "_git",
+                        lambda *a: [] if a[0] == "ls-files" else ["main"])
+    monkeypatch.setattr(repo_audit, "working_tree_files",
+                        lambda: ["scoring.py", "auth.py"])
+    monkeypatch.setattr(repo_audit, "_ignored_by_git", lambda path: False)
+    monkeypatch.setattr(os.path, "exists", lambda p: True)
+
+    kinds = [f.kind for f in repo_audit.audit()]
+    assert kinds.count("UNTRACKED") == 2
+
+
+def test_it_reports_a_tracked_file_that_no_longer_exists(monkeypatch):
+    monkeypatch.setattr(repo_audit, "_git",
+                        lambda *a: (["ironvalue_client.py"]
+                                    if a[0] == "ls-files" else []))
+    monkeypatch.setattr(repo_audit, "working_tree_files", lambda: [])
+    resurrected = [f for f in repo_audit.audit() if f.kind == "RESURRECTED"]
+    assert len(resurrected) == 1
+    assert "ironvalue_client.py" in resurrected[0].path
+    assert "git rm --cached" in resurrected[0].detail
+
+
+def test_it_does_not_flag_deliberately_ignored_files():
+    """.env is untracked ON PURPOSE. Flagging it would train whoever runs
+    this to ignore the output."""
+    if not repo_audit.is_git_repository():
+        pytest.skip("not a git repository")
+    if os.path.exists(os.path.join(REPO, ".env")):
+        assert repo_audit._ignored_by_git(".env")
+
+
+# --- it runs standalone, which is how it is used before a delivery ----
+
+def test_the_script_runs_and_reports_its_exit_code():
+    result = subprocess.run([sys.executable, "repo_audit.py"], cwd=REPO,
+                            capture_output=True, text=True, timeout=60)
+    assert "REPOSITORY AUDIT" in result.stdout
+    assert result.returncode in (0, 1)
+    if result.returncode == 1:
+        pytest.fail("repo_audit.py reports findings:\n" + result.stdout)
+
+
+def test_it_reports_whether_a_remote_exists():
+    """A repository with no remote has not been delivered anywhere,
+    however clean its index is."""
+    if not repo_audit.is_git_repository():
+        pytest.skip("not a git repository")
+    summary = repo_audit.delivery_summary()
+    assert "remotes" in summary
+    assert summary["commit"]
+    assert summary["tracked_files"] > 0
+
+
+def test_it_is_documented_as_a_pre_delivery_step():
+    """A guard nobody knows to run is not a guard."""
+    for path in ("README.md", "docs/HANDOVER_SOURCE.md"):
+        with open(os.path.join(REPO, path), encoding="utf-8") as handle:
+            assert "repo_audit" in handle.read(), (
+                f"{path} does not mention repo_audit.py")
