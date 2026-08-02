@@ -153,6 +153,13 @@ is dropped.
 
 ## 5. Layer 2 — changes in `tt-aws-cdk`
 
+> **Codify the bootstrap done by hand.** To get Layer 1 green, three changes were
+> applied to the live account with the CLI (ECR repo `tt-leadgen`, the OIDC `sub`
+> added to the `tt-github-deploy` trust policy, and an inline `tt-leadgen-ecr`
+> push/pull policy on that role). CDK is the source of truth and the next
+> `cdk deploy` **overwrites the role**, dropping those manual edits. §5.1 must land
+> in `platform_stack.py` before that happens, or image push breaks again.
+
 ### 5.1 `platform_stack.py`
 
 1. Add the ECR repo (same lifecycle rule — keep 15 images):
@@ -167,9 +174,23 @@ is dropped.
    ```
 2. Register `tt-leadgen` so the OIDC role trusts the repo and can push:
    - add a `github_leadgen_repo` field to `config.py` + `cdk.json` context;
-   - append `repo:{owner}/tt-leadgen:*` to the role's `subs` list in
-     `_build_github_deploy_role`;
-   - `self.leadgen_repo.grant_pull_push(role)`.
+   - append the repo's `sub` to the role's `subs` list in
+     `_build_github_deploy_role`, and `self.leadgen_repo.grant_pull_push(role)`.
+
+   **OIDC subject gotcha — the sub is *not* `repo:{owner}/{repo}:*`.** tt-leadgen
+   lives in the **`UtilityAI-OP`** org (not `TractorTuesday`), which has GitHub's
+   **ID-based / immutable subject claim** enabled. The token's `sub` is:
+   ```
+   repo:UtilityAI-OP@288873769/tt-leadgen@1319671830:ref:refs/tags/v26.8.0
+   ```
+   i.e. `org@<orgId>/repo@<repoId>` — not the plain `org/repo`. The trust `sub`
+   pattern must therefore be:
+   ```
+   repo:UtilityAI-OP@288873769/tt-leadgen@1319671830:*
+   ```
+   The IDs are immutable, so hardcoding them is safe. The existing TractorTuesday
+   repos in this role use the plain `repo:{owner}/{repo}:*` form because that org
+   does not have the ID-based claim enabled — do not "normalise" them to match.
    - Extend the role's ECS/CloudFormation resource scopes to include the new
      `tt-leadgen` service + `tt-leadgen` stack **only if** image promotion is done
      from the app repo. Under the locked decision (CDK owns promotion) this is not
@@ -259,16 +280,29 @@ The task def injects these as container env, so the app keeps reading them via
 
 ## 8. GitHub / AWS setup checklist
 
-- [ ] `tt-aws-cdk`: register `tt-leadgen` in the OIDC role `subs` + `grant_pull_push`
-      (§5.1). **Deploy this first** — until it lands, image push is denied.
+**Layer 1 — done (merged to `main`, image build + ECR push verified):**
+
+- [x] `tt-leadgen`: `docker/Dockerfile`, `.dockerignore`,
+      `.github/workflows/docker-publish.yml`.
+- [x] Health-check path confirmed: `/health` (unauthenticated 200, `dashboard.py`).
+- [x] First image built and pushed to ECR (`tt-leadgen:v26.8.0` + `:latest`).
+
+**Applied by hand during bootstrap — must be codified in `tt-aws-cdk` (§5):**
+
+- [x] ECR repo `tt-leadgen` created (`aws ecr create-repository`).
+- [x] OIDC `sub` `repo:UtilityAI-OP@288873769/tt-leadgen@1319671830:*` added to the
+      `tt-github-deploy` trust policy (ID-based claim — see §5.1).
+- [x] Inline `tt-leadgen-ecr` push/pull policy attached to the role.
+- [ ] **Codify all three in `platform_stack.py` before the next `cdk deploy`**,
+      which otherwise overwrites the role and drops them.
+
+**Layer 2 — remaining:**
+
 - [ ] `tt-aws-cdk`: add `leadgen_stack.py`, wire into `app.py`, set `cdk.json` context.
 - [ ] Create Secrets Manager entries under `tt/leadgen/*`.
 - [ ] Provision / choose the ACM cert for the dashboard hostname (`leadgenCertArn`).
-- [ ] `tt-leadgen`: add `docker/Dockerfile`, `.dockerignore`,
-      `.github/workflows/docker-publish.yml`.
-- [ ] Confirm a health-check path on the dashboard for the ALB target group.
-- [ ] First release: tag tt-leadgen → verify image in ECR → set `leadgenImageTag`
-      → merge tt-aws-cdk → confirm the service is healthy and the scan cron fires.
+- [ ] First release: set `leadgenImageTag` → merge tt-aws-cdk → confirm the service
+      is healthy and the scan cron fires.
 
 ---
 
@@ -283,8 +317,6 @@ The task def injects these as container env, so the app keeps reading them via
 
 ## 10. Open items to confirm during implementation
 
-- Dashboard health-check endpoint for the ALB (candidate: `/login`; confirm it
-  returns 200 without auth and is cheap).
 - Whether the scanner needs network egress restrictions differing from the
   dashboard SG (Bright Data / Odoo / OpenAI / Telegram outbound).
 - ALB exposure: public with IP allowlist (as odoo uses `odooAllowIps`) vs internal
