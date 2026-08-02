@@ -1,0 +1,25 @@
+# Keep the build context small and secret-free.
+.git
+.gitignore
+.github
+.venv
+venv
+env
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+
+# Runtime state lives on EFS, never in the image.
+data/
+
+# Secrets never enter the image; env vars are injected by ECS.
+.env
+.env.*
+
+# Not needed at runtime.
+tests/
+docs/
+*.md
+.DS_Store
