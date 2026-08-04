@@ -243,7 +243,7 @@ def add_user_mode(username: str, admin: bool) -> int:
     """
     import getpass
 
-    from users import ROLE_ADMIN, ROLE_USER, UserError, UserStore
+    from users import ROLE_ADMIN, ROLE_REP, UserError, UserStore
 
     store = UserStore()
     if store.count() == 0 and not admin:
@@ -259,7 +259,7 @@ def add_user_mode(username: str, admin: bool) -> int:
 
     try:
         user = store.create(username=username, password=password,
-                            role=ROLE_ADMIN if admin else ROLE_USER)
+                            role=ROLE_ADMIN if admin else ROLE_REP)
     except UserError as e:
         print(f"❌ {e}")
         return 1
