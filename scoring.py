@@ -204,6 +204,10 @@ def value_component(listing) -> Tuple[Optional[float], Optional[float]]:
     already correct for it: the component is not scored, the base is not
     rescaled, and `basis` records why. Inventing a separate penalty would
     mean inventing a magnitude for it.
+
+    This is the FALLBACK value model — used when no real IronValue
+    estimate exists for a listing. See deal_component() for the primary
+    model when one does.
     """
     if implausible_price(listing.get("price")):
         return None, None
@@ -221,15 +225,79 @@ def value_component(listing) -> Tuple[Optional[float], Optional[float]]:
     return W_VALUE * fraction, premium
 
 
+# How much of a discount to IronValue's estimate earns the FULL value
+# score. PROVISIONAL — unlike W_VALUE/W_CATEGORY/W_ENGAGEMENT above,
+# this has NOT been measured against real listings yet (IronValue
+# integration is new as of 2026-08-08). Recalibrate against real
+# outcomes the same way the other weights were, once there's enough
+# data — see docs/HANDOVER_SOURCE.md and this module's header on the
+# 2026-08-08 reversal for why this is deliberately marked provisional.
+DEAL_FULL_POINTS_DISCOUNT = 0.40
+
+
+def deal_component(listing) -> Tuple[Optional[float], Optional[float]]:
+    """(points, discount_fraction) scoring how far BELOW IronValue's real
+    estimate the asking price is — a genuine bargain-vs-market model.
+
+    REVERSES the reasoning in this module's original header (the old
+    make-to-value model was deleted specifically for rewarding
+    underpriced machines, which earns the platform LESS under a
+    percentage-of-hammer-price model). Reinstated 2026-08-08 as an
+    explicit, informed business decision — not a technical fix, not a
+    default, and not something reintroduced quietly. If this stops
+    being wanted, delete this function and restore direct calls to
+    value_component() in score_breakdown() below.
+
+    Unlike the deleted model, the estimate behind this one is real —
+    IronValue's own API response, not a hand-typed table — so it is not
+    a return to FABRICATING a number, only to using a real one as a
+    discount signal, which is the specific part that was previously
+    identified as working against this business's revenue model. That
+    tension has NOT been resolved technically; it has been overridden
+    deliberately, on record, here.
+
+    None means no usable discount signal exists (no IronValue estimate,
+    or no usable asking price) — caller falls back to value_component().
+    """
+    iv = listing.get("ironvalue")
+    if not iv or not isinstance(iv.get("estimate"), (int, float)):
+        return None, None
+    estimate = iv["estimate"]
+    if estimate <= 0:
+        return None, None
+    if implausible_price(listing.get("price")):
+        return None, None
+    price = parse_price(listing.get("price"))
+    if price <= 0:
+        return None, None
+
+    discount_fraction = (estimate - price) / estimate
+    # Overpriced or at-market: no bargain, but never a penalty — the
+    # listing still competes on category/engagement.
+    scored_fraction = max(0.0, min(1.0, discount_fraction / DEAL_FULL_POINTS_DISCOUNT))
+    return W_VALUE * scored_fraction, discount_fraction
+
+
 def compute_score(listing: Dict, valuation=None,
                   price_min: Optional[int] = None,
                   price_max: Optional[int] = None) -> Tuple[int, List[str]]:
     """Score 0-100 plus human-readable reasons.
 
-    `valuation` is accepted and IGNORED. It remains in the signature only
-    so existing callers do not break; the internal estimate it used to
-    carry has been deleted. Do not reintroduce a valuation term without
-    revisiting the business model — see this module's docstring.
+    `valuation` (the parameter) is still accepted and still IGNORED — a
+    real IronValue estimate is read directly from listing["ironvalue"]
+    (set by store.update_ironvalue) instead, inside score_breakdown, so
+    every existing caller keeps working unchanged.
+
+    REVERSAL, 2026-08-08: score_breakdown's value component now prefers
+    deal_component() — a real bargain-vs-market signal from IronValue —
+    over the premium-only value_component() below, when a real IronValue
+    estimate exists on the listing. This is an explicit, informed
+    business decision, made with the specific historical evidence in
+    this module's header in view (the deleted make-to-value model scored
+    a $160,000 Case IH Magnum at 33 and a $10,000 mower at 52, because it
+    rewarded being priced below an estimate under a percentage-of-
+    hammer-price revenue model). That tension is not resolved here; it
+    is knowingly overridden. See deal_component()'s docstring.
 
     `price_min`/`price_max` are accepted for the band-fit note in the
     reasons; they no longer contribute points. The band is a search
@@ -254,8 +322,18 @@ def score_breakdown(listing: Dict, price_min: Optional[int] = None,
     available = 0.0
 
     # --- value ----------------------------------------------------------
-    value_points, premium = value_component(listing)
-    implausible = implausible_price(listing.get("price"))
+    # 2026-08-08: prefers a real bargain-vs-IronValue signal when one
+    # exists; falls back to the premium-only model otherwise. See
+    # deal_component()'s docstring for why this preference order exists
+    # and what it deliberately reverses.
+    deal_points, discount_fraction = deal_component(listing)
+    if deal_points is not None:
+        value_points = deal_points
+        premium = buyers_premium(parse_price(listing.get("price")))
+        implausible = None
+    else:
+        value_points, premium = value_component(listing)
+        implausible = implausible_price(listing.get("price"))
     if value_points is None:
         if implausible:
             # Flagged, not discarded. The listing stays in the funnel and
@@ -271,11 +349,20 @@ def score_breakdown(listing: Dict, price_min: Optional[int] = None,
         base += value_points
         available += W_VALUE
         cap = configured_cap()
-        at_cap = cap is not None and premium >= cap
-        reasons.append(
-            f"Est. buyer's premium ${premium:,.0f}"
-            + (" (at cap — more value earns no more)" if at_cap else "")
-        )
+        at_cap = cap is not None and premium is not None and premium >= cap
+        if discount_fraction is not None:
+            pct = discount_fraction * 100
+            direction = "below" if discount_fraction >= 0 else "above"
+            reasons.append(
+                f"Priced {abs(pct):.0f}% {direction} IronValue estimate"
+                + (" (at cap — more discount earns no more)"
+                   if value_points >= W_VALUE else "")
+            )
+        else:
+            reasons.append(
+                f"Est. buyer's premium ${premium:,.0f}"
+                + (" (at cap — more value earns no more)" if at_cap else "")
+            )
 
     # --- category fit ---------------------------------------------------
     category = listing.get("equipment_category") or detect_category(listing)

@@ -12,6 +12,8 @@ class Store:
         self.data_dir = data_dir or DEFAULT_DATA_DIR
         self.listings_file = os.path.join(self.data_dir, "listings.json")
         self.alerts_file = os.path.join(self.data_dir, "alerts.json")
+        self.deleted_audit_file = os.path.join(
+            self.data_dir, "deleted_listings_audit.json")
         # One lock guards the whole store so a read-modify-write in the CLI
         # process and one in the dashboard process can't interleave and lose
         # each other's writes.
@@ -24,7 +26,8 @@ class Store:
 
     def _ensure_files(self):
         """Create empty JSON files if they don't exist."""
-        for file_path in [self.listings_file, self.alerts_file]:
+        for file_path in [self.listings_file, self.alerts_file,
+                          self.deleted_audit_file]:
             if not os.path.exists(file_path):
                 self._atomic_write(file_path, [])
 
@@ -78,6 +81,7 @@ class Store:
             "image_url": raw_listing.get("image_url", ""),
             "posted_time": raw_listing.get("posted_time", datetime.now().isoformat()),
             "category": raw_listing.get("category"),
+            "equipment_category": raw_listing.get("equipment_category"),
             # Carried through from Bright Data. is_sold is the authoritative
             # delisting signal; the rest were previously discarded.
             "is_sold": raw_listing.get("is_sold"),
@@ -85,6 +89,7 @@ class Store:
             "brand": raw_listing.get("brand"),
             "currency": raw_listing.get("currency"),
             "source_timestamp": raw_listing.get("source_timestamp"),
+            "seller_name": raw_listing.get("seller_name"),
             "last_seen": datetime.now().isoformat(),
             "first_seen": None,
             "price_history": [],
@@ -190,7 +195,8 @@ class Store:
     PROVIDER_FIELDS = (
         "title", "price", "location", "description", "url", "image_url",
         "posted_time", "category", "is_sold", "condition", "brand",
-        "currency", "source_timestamp", "last_seen",
+        "currency", "source_timestamp", "last_seen", "seller_name",
+        "equipment_category",
     )
 
     @classmethod
@@ -222,6 +228,90 @@ class Store:
             if idx is not None:
                 listings[idx]["active"] = False
                 self._write_listings(listings)
+
+    def archive_listing(self, listing_id: str, user, reason: str) -> bool:
+        """Soft-archive: excluded from dashboard/CRM, never hard-deleted.
+
+        Matches the existing pattern in archive_legacy.py (active=False,
+        alert_suppressed, crm_push_suppressed) plus who/when/why, added
+        2026-08-08 for a manual per-listing archive feature. Reversible
+        via unarchive_listing — nothing here is destructive.
+        """
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return False
+            listings[idx]["active"] = False
+            listings[idx]["archived"] = True
+            listings[idx]["alert_suppressed"] = True
+            listings[idx]["crm_push_suppressed"] = True
+            listings[idx]["archived_by"] = getattr(user, "username", str(user))
+            listings[idx]["archived_at"] = datetime.now().isoformat()
+            listings[idx]["archive_reason"] = reason
+            self._write_listings(listings)
+            return True
+
+    def unarchive_listing(self, listing_id: str, user) -> bool:
+        """Reverse archive_listing. Does not restore `active` on its own —
+        the next scan will re-set it correctly if the listing still
+        exists in the feed; this only clears the archive/suppression
+        stamps so it's eligible again."""
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return False
+            listings[idx]["archived"] = False
+            listings[idx]["alert_suppressed"] = False
+            listings[idx]["crm_push_suppressed"] = False
+            listings[idx]["unarchived_by"] = getattr(user, "username", str(user))
+            listings[idx]["unarchived_at"] = datetime.now().isoformat()
+            self._write_listings(listings)
+            return True
+
+    def delete_listing(self, listing_id: str, user, reason: str) -> bool:
+        """Permanently remove one listing. NOT reversible.
+
+        Added 2026-08-08 at the operator's request, as a step up from
+        archive_listing (which is reversible and keeps the record).
+        Before removal, a minimal trace (id, title, url, who, when, why)
+        is appended to deleted_listings_audit.json — the same principle
+        as archive_legacy.py's comment that a defect's evidence should
+        survive even when the bad data itself does not. The full
+        listing record (price history, drafts, CRM push state) is NOT
+        kept — only enough to answer 'what was this and who removed it'
+        later.
+        """
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return False
+            listing = listings[idx]
+            audit = self._read_deleted_audit()
+            audit.append({
+                "id": listing.get("id"),
+                "title": listing.get("title"),
+                "url": listing.get("url"),
+                "deleted_by": getattr(user, "username", str(user)),
+                "deleted_at": datetime.now().isoformat(),
+                "reason": reason,
+            })
+            self._write_deleted_audit(audit)
+            del listings[idx]
+            self._write_listings(listings)
+            return True
+
+    def _read_deleted_audit(self) -> List[Dict]:
+        try:
+            with open(self.deleted_audit_file, "r") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return []
+
+    def _write_deleted_audit(self, audit: List[Dict]) -> None:
+        self._atomic_write(self.deleted_audit_file, audit)
 
     def increment_absent(self, listing_id: str) -> int:
         with self._lock():
@@ -357,6 +447,52 @@ class Store:
             listings[idx]["model"] = (parsed or {}).get("model")
             listings[idx]["hours"] = (parsed or {}).get("hours")
             listings[idx]["year"] = (parsed or {}).get("year")
+            self._write_listings(listings)
+
+    def update_equipment_category(self, listing_id: str, category: str) -> None:
+        """Backfill/refresh equipment_category on an already-stored listing.
+
+        Added alongside the fix that stopped `save_listing()` from
+        silently dropping this field (it was computed every scan by
+        `equipment_category.tag_listing()` but never made it into
+        `normalized`/`PROVIDER_FIELDS`, so it was never persisted).
+
+        This is the --dry-run backfill path: it re-derives the category
+        from title/description already on disk, no network call, so
+        existing listings saved before the fix get tagged without a
+        re-scrape.
+        """
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return
+            listings[idx]["equipment_category"] = category
+            self._write_listings(listings)
+
+    def update_ironvalue(self, listing_id: str, result: Optional[Dict]) -> None:
+        """Store IronValue's real API response, or the fact that it had
+        no match / wasn't available. Added 2026-08-08.
+
+        Originally display-only. Reversed the same day: score_breakdown()
+        in scoring.py now reads listing["ironvalue"] as its preferred
+        value signal (deal_component()), an explicit business decision —
+        see scoring.py's module header and compute_score()'s docstring
+        for the full reasoning and the historical evidence it overrides.
+
+        `result` is IronValueClient.get_valuation()'s raw return value —
+        a real ValuationResponse dict, or None. None is stored as None,
+        not omitted or replaced — a listing IronValue has no comp data
+        for is a real, distinct state from one never checked, and
+        scoring falls back to the premium-only model for it.
+        """
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return
+            listings[idx]["ironvalue"] = result
+            listings[idx]["ironvalue_checked_at"] = datetime.now().isoformat()
             self._write_listings(listings)
 
     # ------------------------------------------------------------------

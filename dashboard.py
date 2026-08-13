@@ -5,16 +5,19 @@ import threading
 import time
 import webbrowser
 from datetime import datetime
+from typing import Dict
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel
 import uvicorn
 from listing_provider import ListingProvider
 from store import Store
 from telegram_client import TelegramClient
 from odoo_client import OdooClient, OdooStageError
 from drafting import Drafter
+from ironvalue_client import IronValueClient
 from pipeline import run_fetch_and_score
 from exceptions import ScanAborted
 from config import REFRESH_INTERVAL_MINUTES
@@ -74,6 +77,7 @@ _telegram = TelegramClient()
 # lacked them entirely, which is why "Run now" never reached Odoo.
 _odoo = OdooClient()
 _drafter = Drafter()
+_ironvalue = IronValueClient()
 _users = UserStore(data_dir=DATA_DIR)
 auth.set_stores(auth.SessionStore(data_dir=DATA_DIR), _users)
 _requests = AccountRequestStore(data_dir=DATA_DIR)
@@ -415,6 +419,43 @@ async def api_save_admin_config(request: Request, user=Depends(require_admin)):
     return JSONResponse(content={"ok": True, "entry": entry})
 
 
+@app.get("/api/excluded-sellers")
+def api_get_excluded_sellers(user=Depends(require_admin)):
+    """Get the current list of excluded seller names."""
+    excluded = admin_config.excluded_seller_names()
+    return JSONResponse(content={"excluded_sellers": excluded})
+
+
+@app.post("/api/excluded-sellers")
+async def api_set_excluded_sellers(request: Request, user=Depends(require_admin)):
+    """Update the list of excluded seller names.
+    
+    Request body should contain:
+    {
+        "sellers": ["Seller A", "Seller B", ...],
+        "reason": "Optional reason for the change"
+    }
+    """
+    payload = await request.json()
+    sellers = payload.get("sellers", [])
+    reason = payload.get("reason", "Excluded sellers updated")
+    
+    try:
+        entry = _admin_config.set(
+            field="excluded_seller_names",
+            value=sellers,
+            user=user,
+            reason=reason)
+    except AdminConfigError as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    
+    return JSONResponse(content={
+        "ok": True,
+        "excluded_sellers": admin_config.excluded_seller_names(),
+        "entry": entry
+    })
+
+
 @app.get("/api/me")
 def api_me(user=Depends(require_user)):
     return JSONResponse(content=user.public())
@@ -520,10 +561,188 @@ async def api_set_contact_status(listing_id: str, request: Request,
     return JSONResponse(content={"ok": True, "entry": entry})
 
 
+@app.post("/api/listings/{listing_id}/push_crm")
+def api_push_crm(listing_id: str, user=Depends(require_manager)):
+    """Manually push ANY listing to the CRM, from the dashboard button.
+
+    Deliberately reuses crm_routing.push_to_crm — the same audited path a
+    scan uses — instead of talking to Odoo directly, so suppression
+    stamps (crm_push_suppressed), dedup (crm_pushed_at) and the origin
+    trail all stay intact no matter what triggered the push.
+
+    No score threshold is required — an operator can pick any listing.
+    Changed from score-gated on 2026-08-08 at the operator's request:
+    scans no longer auto-push (see pipeline.process_listing), so this is
+    now the only path a listing reaches Odoo through.
+
+    If the listing has no draft yet, one is generated here on demand via
+    the real Drafter — which always runs drafting.validate_draft
+    internally (falling back to the safe labelled template on any
+    rejection) — so content rules are never bypassed, only deferred to
+    push time instead of scan time.
+    """
+    listing = _store.get_listing(listing_id)
+    if listing is None:
+        return JSONResponse(content={"error": "No such listing."}, status_code=404)
+
+    if listing.get("archived"):
+        return JSONResponse(
+            content={"error": "This listing is archived. Unarchive it first."},
+            status_code=409)
+
+    if not _odoo.is_configured:
+        return JSONResponse(content={"error": "Odoo is not configured."},
+                            status_code=409)
+
+    score = listing.get("score") or 0
+    reasons = listing.get("score_reasons", [])
+    draft = listing.get("draft_at_alert")
+    draft_source = listing.get("draft_source_at_alert")
+
+    if not draft:
+        import crm_routing
+        draft, draft_source = crm_routing._draft(_drafter, listing, score, reasons)
+        if not draft:
+            return JSONResponse(
+                content={"error": "Draft generation failed — see server log."},
+                status_code=409)
+        if not _store.is_alerted(listing_id):
+            _store.mark_alerted(listing_id, score, draft, draft_source=draft_source)
+
+    import crm_routing
+    result = crm_routing.push_to_crm(listing, score, draft, _store, _odoo,
+                                     entry_point="dashboard_manual")
+    return JSONResponse(content={"ok": result in ("pushed", "already_pushed"),
+                                 "result": result})
+
+
+class ReasonBody(BaseModel):
+    reason: str = ""
+
+
+class BulkIdsBody(BaseModel):
+    ids: list[str] = []
+    reason: str = ""
+
+
+@app.post("/api/listings/{listing_id}/archive")
+def api_archive_listing(listing_id: str, body: ReasonBody,
+                        user=Depends(require_manager)):
+    """Soft-archive a listing: hidden from the workable list, can never
+    alert or push to CRM again, until unarchived. Never deletes the
+    record — see store.archive_listing. Requires a reason, same
+    convention as admin_config's operational-setting changes.
+
+    Fixed 2026-08-08: the body parameter was previously a bare `dict`,
+    which FastAPI does not reliably parse as a JSON request body,
+    producing a server error whose non-JSON response made the browser's
+    resp.json() throw — surfacing to the operator as a misleading
+    'Network error' instead of the real cause. A proper pydantic model
+    (ReasonBody) fixes this.
+    """
+    reason = body.reason.strip()
+    if len(reason) < 10:
+        return JSONResponse(
+            content={"error": "A reason of at least 10 characters is required."},
+            status_code=400)
+    ok = _store.archive_listing(listing_id, user, reason)
+    if not ok:
+        return JSONResponse(content={"error": "No such listing."}, status_code=404)
+    return JSONResponse(content={"ok": True})
+
+
+@app.post("/api/listings/{listing_id}/unarchive")
+def api_unarchive_listing(listing_id: str, user=Depends(require_manager)):
+    """Reverse api_archive_listing."""
+    ok = _store.unarchive_listing(listing_id, user)
+    if not ok:
+        return JSONResponse(content={"error": "No such listing."}, status_code=404)
+    return JSONResponse(content={"ok": True})
+
+
+@app.delete("/api/listings/{listing_id}")
+def api_delete_listing(listing_id: str, body: ReasonBody,
+                       user=Depends(require_manager)):
+    """Permanently delete one listing. Unlike archive, this is NOT
+    reversible from the dashboard. A minimal record (id, title, who,
+    when, why) is appended to data/deleted_listings_audit.json BEFORE
+    the listing is removed, so there is still a trace of what existed
+    and why it was removed — matching this codebase's general stance
+    against silent, untraceable data loss — even though the full
+    listing record itself is gone. Requires a reason."""
+    reason = body.reason.strip()
+    if len(reason) < 10:
+        return JSONResponse(
+            content={"error": "A reason of at least 10 characters is required."},
+            status_code=400)
+    ok = _store.delete_listing(listing_id, user, reason)
+    if not ok:
+        return JSONResponse(content={"error": "No such listing."}, status_code=404)
+    return JSONResponse(content={"ok": True})
+
+
+@app.post("/api/listings/bulk_delete")
+def api_bulk_delete_listings(body: BulkIdsBody, user=Depends(require_manager)):
+    """Permanently delete several listings at once. Same audit trail and
+    same reason requirement as api_delete_listing, applied per listing."""
+    reason = body.reason.strip()
+    if len(reason) < 10:
+        return JSONResponse(
+            content={"error": "A reason of at least 10 characters is required."},
+            status_code=400)
+    if not body.ids:
+        return JSONResponse(content={"error": "No listing ids given."},
+                            status_code=400)
+    deleted = []
+    missing = []
+    for listing_id in body.ids:
+        if _store.delete_listing(listing_id, user, reason):
+            deleted.append(listing_id)
+        else:
+            missing.append(listing_id)
+    return JSONResponse(content={"ok": True, "deleted": deleted, "missing": missing})
+
+
+def _is_seller_excluded(listing: Dict, excluded_sellers_lower: list) -> bool:
+    """Check if a listing's seller is in the excluded list.
+    
+    Checks seller_name field (case-insensitive) and also searches the
+    description for seller name patterns.
+    """
+    seller_name = listing.get("seller_name", "")
+    if seller_name:
+        seller_lower = seller_name.lower()
+        for excluded in excluded_sellers_lower:
+            if excluded in seller_lower or seller_lower in excluded:
+                return True
+    
+    # Also check description for common seller name patterns
+    description = listing.get("description", "")
+    if description:
+        description_lower = description.lower()
+        for excluded in excluded_sellers_lower:
+            # Match patterns like "John Smith" or variations
+            if excluded in description_lower:
+                return True
+    
+    return False
+
+
 @app.get("/api/listings/workable")
 def api_workable(user=Depends(require_user)):
-    """Active listings nobody has acted on. The team's working list."""
+    """Active listings nobody has acted on. The team's working list.
+    Excludes any listings from sellers on the excluded list."""
     listings = _store.get_workable_listings()
+    
+    # Filter out excluded sellers
+    excluded_sellers = admin_config.excluded_seller_names()
+    if excluded_sellers:
+        excluded_lower = [name.lower() for name in excluded_sellers]
+        listings = [
+            listing for listing in listings
+            if not _is_seller_excluded(listing, excluded_lower)
+        ]
+    
     return JSONResponse(content={"count": len(listings), "listings": listings})
 
 # Embedded sample data (fallback)
@@ -624,7 +843,7 @@ def _fetch_and_store(keyword: str = None, limit: int = None) -> dict:
     provider = ListingProvider()
     config = load_config()
     stats = run_fetch_and_score(
-        provider, _store, None, telegram=_telegram,
+        provider, _store, _ironvalue, telegram=_telegram,
         stop_check=lambda: pause_event.is_set() or refresh_event.is_set(),
         # Without these a dashboard-triggered scan alerted on Telegram but
         # never created a single Odoo opportunity — the CRM push existed
@@ -1249,7 +1468,7 @@ async def dashboard(user=Depends(require_user)):
         }
         .table-header {
             display: grid;
-            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 128px 90px;
+            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 90px 200px;
             padding: 10px 16px;
             background: #f0ebdc;
             border-bottom: 1px solid #ddd6c4;
@@ -1261,7 +1480,7 @@ async def dashboard(user=Depends(require_user)):
         }
         .table-row {
             display: grid;
-            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 128px 90px;
+            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 90px 200px;
             padding: 12px 16px;
             border-bottom: 1px solid #eee9db;
             border-left: 4px solid #8c8672;
@@ -1309,6 +1528,12 @@ async def dashboard(user=Depends(require_user)):
             font-size: 13px;
             color: #5a5647;
         }
+        .table-row .ironvalue-col {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 13px;
+            color: #5a5647;
+            cursor: help;
+        }
         .table-row .delta-col {
             font-family: 'IBM Plex Mono', monospace;
             font-size: 13px;
@@ -1326,6 +1551,77 @@ async def dashboard(user=Depends(require_user)):
         }
         .status-badge.active { background: #e4ede1; color: #2f5d34; }
         .status-badge.inactive { background: #efead9; color: #8c8672; }
+
+        .table-row .contact-col {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 12px;
+            color: #3a362c;
+        }
+        .table-row .contact-col.empty { color: #c9c0a6; }
+
+        .action-col {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .action-btn {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
+            text-transform: uppercase;
+            border-radius: 3px;
+            border: 1px solid #c9c0a6;
+            background: #fbf9f1;
+            color: #3a362c;
+            padding: 4px 8px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .action-btn:hover:not(:disabled) { background: #f0ebdc; }
+        .action-btn:disabled { cursor: default; opacity: 0.75; }
+        .action-btn-danger {
+            border-color: #8a2f2f; color: #8a2f2f;
+        }
+        .action-btn-danger:hover:not(:disabled) {
+            background: #f6e6e6;
+        }
+        .bulk-select-box {
+            margin-right: 6px;
+            vertical-align: middle;
+        }
+        .action-btn.approached-done {
+            background: #e4ede1; border-color: #2f5d34; color: #2f5d34;
+        }
+        .action-btn.crm-done {
+            background: #e4ede1; border-color: #2f5d34; color: #2f5d34;
+        }
+        .action-btn.crm-suppressed {
+            background: #f3e1db; border-color: #8c3222; color: #8c3222;
+        }
+
+        /* toast notifications */
+        .toast-stack {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            z-index: 999;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .toast {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 10px 16px;
+            border-radius: 3px;
+            color: #f5f2e8;
+            background: #2f5d34;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+            max-width: 320px;
+        }
+        .toast.error { background: #8c3222; }
 
         .empty-state {
             padding: 40px 16px;
@@ -1520,7 +1816,7 @@ async def dashboard(user=Depends(require_user)):
             .container { padding: 0 16px; }
             .header-inner { flex-direction: column; align-items: stretch; }
             .table-header, .table-row {
-                grid-template-columns: 60px 1fr 1fr 1fr 1fr 90px 70px;
+                grid-template-columns: 60px 1fr 1fr 1fr 1fr 1fr 100px 90px 70px 150px;
                 font-size: 10px;
                 padding: 8px 10px;
             }
@@ -1598,11 +1894,20 @@ async def dashboard(user=Depends(require_user)):
             <option value="65">Score 65+</option>
             <option value="80">Score 80+</option>
         </select>
+        <div class="search-wrap" style="flex: 1 1 220px;">
+            <i class="fas fa-ban"></i>
+            <input class="tt-input" id="excludeIdsInput"
+                   placeholder="Exclude listing IDs (comma-separated)"
+                   oninput="filterTable()" title="Hide specific listings from this view without deleting them." />
+        </div>
         <div class="status-toggle" id="statusToggle">
             <button class="active" data-status="all" onclick="setStatusFilter('all')">All</button>
             <button data-status="active" onclick="setStatusFilter('active')">Active</button>
             <button data-status="inactive" onclick="setStatusFilter('inactive')">Inactive</button>
+            <button data-status="archived" onclick="setStatusFilter('archived')">Archived</button>
         </div>
+        <button class="action-btn" id="bulkDeleteBtn" style="display:none;"
+                onclick="bulkDeleteSelected()">DELETE SELECTED (<span id="bulkDeleteCount">0</span>)</button>
     </div>
 
     <!-- table -->
@@ -1612,14 +1917,19 @@ async def dashboard(user=Depends(require_user)):
             <div>EQUIPMENT</div>
             <div>LISTED</div>
             <div>EST. PREMIUM</div>
+            <div>IRONVALUE</div>
             <div>CATEGORY</div>
+            <div>CONTACT</div>
             <div>SCORE</div>
             <div>STATUS</div>
+            <div>ACTIONS</div>
         </div>
         <div id="tableBody">
             <div class="empty-state">Loading listings...</div>
         </div>
     </div>
+
+    <div class="toast-stack" id="toastStack"></div>
 
     <div style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:#8c8672;text-align:center;margin-top:18px;letter-spacing:0.03em;">
         DATA FROM CACHED LISTINGS — <span id="recordCount">0</span> RECORDS SHOWN
@@ -1682,6 +1992,249 @@ function brandOf(l) {
     return (l && l.make) ? l.make : null;
 }
 
+// ----- Fix 4: phone-number extraction (display only) -----
+// Scans the listing's description for a phone number. This is purely a
+// presentational convenience for the dashboard — it never writes back to
+// `description`, and it is not wired into `drafting.py`'s outreach
+// messages, which have their own, separately validated content rules.
+const PHONE_REGEX = /(?:\\+?\\d{1,3}[-.\\s]?)?\\(?\\d{2,4}\\)?[-.\\s]?\\d{3,4}[-.\\s]?\\d{3,4}/g;
+
+function extractPhone(text) {
+    if (!text) return null;
+    const matches = text.match(PHONE_REGEX);
+    if (!matches) return null;
+    // Prefer the match with the most digits — short digit runs ("2026",
+    // a model year; "200" from an engagement/measurement string) match
+    // the pattern too, so the longest digit run is the best guess at an
+    // actual phone number rather than an incidental number in the text.
+    let best = null;
+    let bestDigits = 0;
+    for (const m of matches) {
+        const digits = m.replace(/\\D/g, '').length;
+        if (digits >= 7 && digits > bestDigits) {
+            best = m.trim();
+            bestDigits = digits;
+        }
+    }
+    return best;
+}
+
+// ----- toast notifications -----
+function showToast(message, isError) {
+    const stack = document.getElementById('toastStack');
+    if (!stack) return;
+    const el = document.createElement('div');
+    el.className = 'toast' + (isError ? ' error' : '');
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => el.remove(), 4000);
+}
+
+// ----- Archive / unarchive -----
+// Soft-archive only — never deletes the record. See store.archive_listing.
+async function archiveListing(id, evt) {
+    if (evt) evt.stopPropagation();
+    const btn = evt ? evt.currentTarget : null;
+    const isArchived = btn && btn.dataset.archived === 'true';
+    if (!isArchived) {
+        const reason = prompt('Reason for archiving this listing (10+ characters):');
+        if (!reason || reason.trim().length < 10) {
+            if (reason !== null) showToast('Reason must be at least 10 characters.', true);
+            return;
+        }
+        if (btn) { btn.disabled = true; btn.textContent = 'ARCHIVING…'; }
+        try {
+            const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/archive`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reason: reason.trim() })
+            });
+            const data = await resp.json();
+            if (!resp.ok) {
+                showToast(data.error || 'Could not archive listing.', true);
+                if (btn) { btn.disabled = false; btn.textContent = 'ARCHIVE'; }
+                return;
+            }
+            const l = listings.find(item => item.id === id);
+            if (l) l.archived = true;
+            showToast('Listing archived.');
+            renderTable();
+        } catch (e) {
+            showToast('Network error archiving listing.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'ARCHIVE'; }
+        }
+    } else {
+        if (btn) { btn.disabled = true; btn.textContent = 'RESTORING…'; }
+        try {
+            const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/unarchive`, {
+                method: 'POST'
+            });
+            const data = await resp.json();
+            if (!resp.ok) {
+                showToast(data.error || 'Could not unarchive listing.', true);
+                if (btn) { btn.disabled = false; btn.textContent = 'UNARCHIVE'; }
+                return;
+            }
+            const l = listings.find(item => item.id === id);
+            if (l) l.archived = false;
+            showToast('Listing restored.');
+            renderTable();
+        } catch (e) {
+            showToast('Network error unarchiving listing.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'UNARCHIVE'; }
+        }
+    }
+}
+
+// ----- Delete (permanent) -----
+async function deleteListing(id, evt) {
+    if (evt) evt.stopPropagation();
+    const l = listings.find(item => item.id === id);
+    const label = l ? (l.title || id) : id;
+    const reason = prompt(
+        `Permanently delete "${label}"? This cannot be undone from the dashboard.\n` +
+        `Reason (10+ characters):`);
+    if (!reason || reason.trim().length < 10) {
+        if (reason !== null) showToast('Reason must be at least 10 characters.', true);
+        return;
+    }
+    try {
+        const resp = await fetch(`/api/listings/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: reason.trim() })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(data.error || 'Could not delete listing.', true);
+            return;
+        }
+        listings = listings.filter(item => item.id !== id);
+        selectedForBulkDelete.delete(String(id));
+        showToast('Listing deleted.');
+        renderTable();
+        renderStats();
+        updateBulkDeleteButton();
+    } catch (e) {
+        showToast('Network error deleting listing.', true);
+    }
+}
+
+// ----- Bulk delete -----
+function onBulkSelectChange() {
+    selectedForBulkDelete = new Set(
+        Array.from(document.querySelectorAll('.bulk-select-box:checked'))
+            .map(cb => cb.dataset.id)
+    );
+    updateBulkDeleteButton();
+}
+
+function updateBulkDeleteButton() {
+    const btn = document.getElementById('bulkDeleteBtn');
+    const count = document.getElementById('bulkDeleteCount');
+    count.textContent = selectedForBulkDelete.size;
+    btn.style.display = selectedForBulkDelete.size > 0 ? '' : 'none';
+}
+
+async function bulkDeleteSelected() {
+    const ids = Array.from(selectedForBulkDelete);
+    if (ids.length === 0) return;
+    const reason = prompt(
+        `Permanently delete ${ids.length} listing(s)? This cannot be undone from the dashboard.\n` +
+        `Reason (10+ characters):`);
+    if (!reason || reason.trim().length < 10) {
+        if (reason !== null) showToast('Reason must be at least 10 characters.', true);
+        return;
+    }
+    try {
+        const resp = await fetch('/api/listings/bulk_delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids, reason: reason.trim() })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(data.error || 'Could not delete listings.', true);
+            return;
+        }
+        listings = listings.filter(item => !data.deleted.includes(item.id));
+        selectedForBulkDelete.clear();
+        showToast(`${data.deleted.length} listing(s) deleted.` +
+                  (data.missing.length ? ` ${data.missing.length} were already gone.` : ''));
+        renderTable();
+        renderStats();
+        updateBulkDeleteButton();
+    } catch (e) {
+        showToast('Network error deleting listings.', true);
+    }
+}
+
+
+async function markApproached(id, evt) {
+    if (evt) evt.stopPropagation();
+    const btn = evt ? evt.currentTarget : null;
+    try {
+        const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/contact`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ state: 'CONTACTED' })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(data.error || 'Could not mark as approached.', true);
+            return;
+        }
+        const l = listings.find(item => item.id === id);
+        if (l) l.contact_status = 'CONTACTED';
+        if (btn) {
+            btn.textContent = 'APPROACHED ✓';
+            btn.disabled = true;
+            btn.classList.add('approached-done');
+        }
+        showToast('Marked as approached.');
+    } catch (e) {
+        showToast('Network error marking as approached.', true);
+    }
+}
+
+// ----- Fix 2: send to CRM -----
+// Reuses the same audited push path a scan uses (crm_routing.push_to_crm
+// via /api/listings/{id}/push_crm) rather than posting straight to Odoo
+// from the browser, so suppression stamps, dedup and the origin trail
+// stay intact regardless of what triggered the push.
+async function sendToCrm(id, evt) {
+    if (evt) evt.stopPropagation();
+    const btn = evt ? evt.currentTarget : null;
+    if (btn) { btn.disabled = true; btn.textContent = 'SENDING…'; }
+    try {
+        const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/push_crm`, {
+            method: 'POST'
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(data.error || 'Could not send to CRM.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'SEND TO CRM'; }
+            return;
+        }
+        if (data.result === 'pushed') {
+            showToast('Sent to CRM.');
+            if (btn) { btn.textContent = 'IN CRM ✓'; btn.classList.add('crm-done'); }
+        } else if (data.result === 'already_pushed') {
+            showToast('Already in the CRM.');
+            if (btn) { btn.textContent = 'IN CRM ✓'; btn.classList.add('crm-done'); btn.disabled = true; }
+        } else if (data.result === 'suppressed') {
+            showToast('CRM push is suppressed for this listing.', true);
+            if (btn) { btn.textContent = 'SUPPRESSED'; btn.classList.add('crm-suppressed'); }
+        } else {
+            showToast('CRM push failed — it will retry on the next scan.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'SEND TO CRM'; }
+        }
+    } catch (e) {
+        showToast('Network error sending to CRM.', true);
+        if (btn) { btn.disabled = false; btn.textContent = 'SEND TO CRM'; }
+    }
+}
+
 // ----- HELPER FUNCTIONS -----
 function currency(n) {
     if (n === undefined || n === null) return '—';
@@ -1740,6 +2293,7 @@ function renderGauge(score) {
 
 // ----- STATE -----
 let listings = [];
+let selectedForBulkDelete = new Set();
 let currentStatus = 'all';
 let currentScoreMin = 0;
 
@@ -1773,15 +2327,29 @@ function renderTable() {
     const search = document.getElementById('searchInput').value.toLowerCase();
     const scoreMin = parseInt(document.getElementById('scoreFilter').value) || 0;
     const status = currentStatus;
+    // Fix 3: exclude specific listings by ID. There is no seller/user
+    // account on a scraped listing to filter by (see dashboard note) —
+    // this excludes by the listing's own id, which does exist.
+    const excludeIds = document.getElementById('excludeIdsInput').value
+        .split(',').map(s => s.trim()).filter(Boolean);
 
     let filtered = listings.filter(l => {
         const matchSearch = (l.title || '').toLowerCase().includes(search) ||
                             (l.location || '').toLowerCase().includes(search) ||
                             (l.id || '').toLowerCase().includes(search);
         const matchScore = (l.score || 0) >= scoreMin;
+        // Archived listings only ever show under the dedicated
+        // "Archived" tab — every other tab excludes them, so archiving
+        // actually removes a listing from the working view instead of
+        // just relabeling its button in place.
+        if (status === 'archived') {
+            return !!l.archived && matchSearch && matchScore;
+        }
+        if (l.archived) return false;
         const matchStatus = status === 'all' ? true :
                             (status === 'active' ? l.active !== false : l.active === false);
-        return matchSearch && matchScore && matchStatus;
+        const notExcluded = !excludeIds.includes(String(l.id));
+        return matchSearch && matchScore && matchStatus && notExcluded;
     });
 
     // Highest score first, so the strongest deals are always at the top.
@@ -1804,6 +2372,18 @@ function renderTable() {
         // "delta" against it; both have been removed along with the model
         // that produced them.
         const premium = premiumOf(price);
+        // IronValue's real API response, or None — see
+        // store.update_ironvalue. Display only, never fed into scoring.
+        const iv = l.ironvalue;
+        let ironvalueDisplay = '—';
+        let ironvalueTooltip = 'Not checked yet, or no comparable data found.';
+        if (iv && typeof iv.estimate === 'number') {
+            ironvalueDisplay = currency(iv.estimate);
+            const rangeStr = (typeof iv.low === 'number' && typeof iv.high === 'number')
+                ? ` (range ${currency(iv.low)}–${currency(iv.high)})` : '';
+            const compsStr = iv.n_comparables ? `, ${iv.n_comparables} comparables` : '';
+            ironvalueTooltip = `IronValue estimate${rangeStr}${compsStr}`;
+        }
         const category = l.equipment_category || '—';
         const activeStatus = l.active !== false ? 'active' : 'inactive';
         const statusLabel = l.active !== false ? 'ACTIVE' : 'INACTIVE';
@@ -1811,9 +2391,18 @@ function renderTable() {
         const posted = daysAgo(firstSeen);
         // build detail line from description or just title
         const detail = l.description ? l.description.substring(0, 60) : (l.title || '');
+        const phone = extractPhone(l.description);
+        const isApproached = l.contact_status && l.contact_status !== 'NEW';
+        const isCrmPushed = !!l.crm_pushed_at;
+        const isCrmSuppressed = !!l.crm_push_suppressed;
         return `
         <div class="table-row" style="border-left-color:${brandColor};" onclick="openDrawer('${l.id}')">
-            <div class="id-col" title="${l.id || ''}">${l.id ? '#' + String(l.id).slice(-6) : '—'}</div>
+            <div class="id-col" onclick="event.stopPropagation()">
+                <input type="checkbox" class="bulk-select-box" data-id="${l.id}"
+                       ${selectedForBulkDelete.has(String(l.id)) ? 'checked' : ''}
+                       onchange="onBulkSelectChange()" />
+                <span title="${l.id || ''}">${l.id ? '#' + String(l.id).slice(-6) : '—'}</span>
+            </div>
             <div>
                 <div class="equip-title">${l.title || 'Untitled'}</div>
                 <div class="equip-detail">${detail}</div>
@@ -1824,9 +2413,30 @@ function renderTable() {
             </div>
             <div class="price-col">${currency(price)}</div>
             <div class="value-col">${premium === null ? '—' : currency(premium)}</div>
+            <div class="ironvalue-col" title="${ironvalueTooltip}">${ironvalueDisplay}</div>
             <div class="delta-col">${category}</div>
+            <div class="contact-col ${phone ? '' : 'empty'}">${phone || '—'}</div>
             <div>${renderGauge(l.score || 0)}</div>
             <div><span class="status-badge ${activeStatus}">${statusLabel}</span></div>
+            <div class="action-col" onclick="event.stopPropagation()">
+                <button class="action-btn ${isApproached ? 'approached-done' : ''}"
+                        onclick="markApproached('${l.id}', event)" ${isApproached ? 'disabled' : ''}>
+                    ${isApproached ? 'APPROACHED ✓' : 'APPROACHED'}
+                </button>
+                <button class="action-btn ${isCrmPushed ? 'crm-done' : (isCrmSuppressed ? 'crm-suppressed' : '')}"
+                        onclick="sendToCrm('${l.id}', event)" ${isCrmPushed ? 'disabled' : ''}>
+                    ${isCrmPushed ? 'IN CRM ✓' : (isCrmSuppressed ? 'SUPPRESSED' : 'SEND TO CRM')}
+                </button>
+                <button class="action-btn ${l.archived ? 'archived-done' : ''}"
+                        data-archived="${l.archived ? 'true' : 'false'}"
+                        onclick="archiveListing('${l.id}', event)">
+                    ${l.archived ? 'UNARCHIVE' : 'ARCHIVE'}
+                </button>
+                <button class="action-btn action-btn-danger"
+                        onclick="deleteListing('${l.id}', event)">
+                    DELETE
+                </button>
+            </div>
         </div>
         `;
     }).join('');

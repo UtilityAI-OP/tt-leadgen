@@ -147,10 +147,28 @@ def validate_premium_cap(value) -> Optional[float]:
     return value
 
 
+def validate_excluded_seller_names(value) -> List[str]:
+    """Normalize a list of seller names to exclude. Case-insensitive matching."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        # Split by comma and strip whitespace
+        names = [name.strip() for name in value.split(",")]
+        return [name for name in names if name]
+    if isinstance(value, list):
+        # Clean up list items
+        names = [str(name).strip() for name in value if name]
+        return names
+    raise AdminConfigError(
+        f"excluded_seller_names must be a comma-separated list or array, "
+        f"got {value!r}.")
+
+
 FIELDS = {
     "score_threshold": validate_threshold,
     "buyers_premium_rate": validate_premium_rate,
     "buyers_premium_cap": validate_premium_cap,
+    "excluded_seller_names": validate_excluded_seller_names,
 }
 
 # Fields whose change must carry a written reason. The threshold is here
@@ -338,6 +356,11 @@ def _seed(field: str):
         from premium import DEFAULT_PREMIUM_CAP
 
         return DEFAULT_PREMIUM_CAP
+    if field == "excluded_seller_names":
+        raw = settings.get("EXCLUDED_SELLER_NAMES")
+        if raw:
+            return validate_excluded_seller_names(raw)
+        return []
     raise AdminConfigError(f"No seed defined for {field!r}.")
 
 
@@ -371,3 +394,8 @@ def premium_rate() -> float:
 
 def premium_cap() -> Optional[float]:
     return validate_premium_cap(store().get("buyers_premium_cap"))
+
+
+def excluded_seller_names() -> List[str]:
+    """Get the list of excluded seller names (case-insensitive for matching)."""
+    return validate_excluded_seller_names(store().get("excluded_seller_names"))

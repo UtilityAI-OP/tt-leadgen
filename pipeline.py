@@ -89,6 +89,17 @@ def process_listing(
         parsed = parse_tractor_data(text)
         store.update_parsed(listing_id, parsed)
 
+        # Real IronValue valuation. As of 2026-08-08 this IS an input to
+        # compute_score below (deal_component in scoring.py) — an
+        # explicit business decision overriding this module's original
+        # value model. See store.update_ironvalue and scoring.py for the
+        # full reasoning. `valuer` was an accepted-but-unused parameter
+        # until 2026-08-08; this is its first real use.
+        if valuer is not None:
+            listing = store.get_listing(listing_id)  # has make/model/year now
+            iv_result = valuer.get_valuation(listing)
+            store.update_ironvalue(listing_id, iv_result)
+
         score, reasons = compute_score(
             listing,
             price_min=getattr(config, "price_min", None),
@@ -122,10 +133,15 @@ def process_listing(
                 if telegram.send_listing_alert(listing, score):
                     store.mark_telegram_alerted(listing_id)
 
-            # Same threshold, same routing, same CRM writes as the CLI
-            # scan. This branch is why a dashboard-triggered scan now
-            # reaches Odoo at all.
-            if odoo is not None or drafter is not None:
+            # CRM push is deliberately NOT automatic here. A scan still
+            # drafts and alerts (so a reviewer can see what would be
+            # sent), but never pushes to Odoo on its own — `odoo=None`
+            # regardless of what the caller passed in. Sending to the
+            # CRM is a manual, human decision made from the dashboard
+            # (see dashboard.py's push_crm endpoint), on ANY listing the
+            # operator picks, not gated by score. This was changed from
+            # automatic score-gated pushing on 2026-08-08.
+            if drafter is not None:
                 handle_qualified_listing(
                     listing, score, reasons,
                     store, odoo, drafter, on_alert=on_alert,

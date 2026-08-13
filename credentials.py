@@ -148,6 +148,25 @@ GROUPS: Dict[str, Group] = {
             "created, with a generic draft."
         ),
     ),
+    "ironvalue": Group(
+        "ironvalue", "IronValue (machine valuation)", required=False,
+        summary=(
+            "Real comparable-sales valuation for a listing, from "
+            "IronValue's own API — added 2026-08-08, replacing the "
+            "hand-typed, fabricated valuation model deleted earlier (see "
+            "docs/HANDOVER_SOURCE.md). Optional: without it, scoring.py's "
+            "valuation input stays None exactly as before, and nothing "
+            "degrades. When set, a missing match or an API error also "
+            "yields None for that listing — the client never guesses a "
+            "number and never fabricates one. Confirmed 2026-08-08: only "
+            "IRONVALUE_API_URL + IRONVALUE_API_KEY are required for the "
+            "/valuations call; the other two are independently optional."
+        ),
+        # Only URL + API key are confirmed required together; gateway key
+        # id / report secret may be unused, so a partial group here is
+        # not an error.
+        partial_is_error=False,
+    ),
 }
 
 
@@ -409,6 +428,41 @@ CREDENTIALS: List[Credential] = [
             "Set OPENAI_MODEL to override the model. Drafts are always "
             "reviewed by a human before sending — there is no send path."
         ),
+    ),
+    Credential(
+        "IRONVALUE_API_URL", "ironvalue", "IronValue API base URL",
+        purpose="Base URL the client calls for /valuations.",
+        where="Given directly by IronValue/the account owner.",
+        breaks_without="No valuation. scoring.py's valuation input stays None.",
+        required=False,
+        secret=False,
+    ),
+    Credential(
+        "IRONVALUE_API_KEY", "ironvalue", "IronValue API key",
+        purpose="Auth credential sent on every /valuations call.",
+        where="Given directly by IronValue/the account owner.",
+        breaks_without="No valuation. scoring.py's valuation input stays None.",
+        required=False,
+    ),
+    Credential(
+        "IRONVALUE_GATEWAY_KEY_ID", "ironvalue", "IronValue API Gateway key id",
+        purpose=(
+            "The API is fronted by an API Gateway; this identifies the "
+            "gateway-level key, separate from the API key itself."
+        ),
+        where="Given directly by IronValue/the account owner.",
+        breaks_without="No valuation. scoring.py's valuation input stays None.",
+        required=False,
+    ),
+    Credential(
+        "IRONVALUE_REPORT_SECRET", "ironvalue", "IronValue report secret",
+        purpose=(
+            "Additional secret required alongside the API key — exact use "
+            "not documented publicly; sent as given by IronValue."
+        ),
+        where="Given directly by IronValue/the account owner.",
+        breaks_without="No valuation. scoring.py's valuation input stays None.",
+        required=False,
     ),
 ]
 

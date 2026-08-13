@@ -197,6 +197,20 @@ __IDENTITY_CSS__
     </div>
 
     <div style="margin-top:22px; border-top:1px solid #e6ddc8; padding-top:16px"></div>
+    <label>Exclude sellers by name</label>
+    <textarea id="ac_excluded_sellers" class="tt-input" 
+              style="font-family:'IBM Plex Mono',monospace; min-height:80px; resize:vertical"
+              placeholder="Enter seller names to exclude, one per line or comma-separated&#10;Examples:&#10;- John Smith&#10;- Farm Equipment Co."></textarea>
+    <div class="hint">
+      Listings from sellers whose names match these entries will be hidden from the workable list.
+      Matching is case-insensitive and partial (so &quot;Smith&quot; matches &quot;John Smith&quot;).
+      This does not delete listings — they remain in the system and can be searched or filtered manually.
+    </div>
+    <div style="margin-top:10px">
+      <button class="tt-btn" onclick="saveExcludedSellers()">Save excluded sellers</button>
+    </div>
+
+    <div style="margin-top:22px; border-top:1px solid #e6ddc8; padding-top:16px"></div>
     <label>Change history</label>
     <table><thead><tr><th>When</th><th>Setting</th><th>From</th><th>To</th>
       <th>By</th><th>Reason</th></tr></thead>
@@ -412,6 +426,11 @@ function loadAdminConfig(){
     document.getElementById('ac_cap').value =
       s.buyers_premium_cap.value === null ? '' : s.buyers_premium_cap.value;
     document.getElementById('ac_premium_desc').textContent = d.premium_description;
+    
+    // Load excluded sellers list
+    if(s.excluded_seller_names && Array.isArray(s.excluded_seller_names.value)){
+      document.getElementById('ac_excluded_sellers').value = s.excluded_seller_names.value.join(String.fromCharCode(10));
+    }
 
     var rows = d.history || [];
     document.getElementById('ac_history_empty').style.display = rows.length ? 'none' : '';
@@ -451,6 +470,20 @@ function savePremium(){
       var cap = document.getElementById('ac_cap').value;
       saveSetting('buyers_premium_cap', cap === '' ? null : Number(cap), '');
     });
+}
+function saveExcludedSellers(){
+  var text = document.getElementById('ac_excluded_sellers').value;
+  // Parse sellers from textarea - split by newlines and commas, trim whitespace
+  var lines = text.split(String.fromCharCode(10)); // newline
+  var sellers = [];
+  for(var i=0; i<lines.length; i++){
+    var items = lines[i].split(',');
+    for(var j=0; j<items.length; j++){
+      var trimmed = items[j].trim();
+      if(trimmed.length > 0) sellers.push(trimmed);
+    }
+  }
+  saveSetting('excluded_seller_names', sellers, 'Excluded sellers updated');
 }
 function estimate() {
   clearTimeout(estTimer);

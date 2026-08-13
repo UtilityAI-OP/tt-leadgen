@@ -11,6 +11,7 @@ from store import Store
 from scoring import compute_score, has_recent_price_drop
 from parsing import parse_tractor_data
 from telegram_client import TelegramClient
+from ironvalue_client import IronValueClient
 from pipeline import (process_listing, record_absences, age_out_stale,
                       run_fetch_and_score)
 from crm_routing import handle_qualified_listing
@@ -20,6 +21,7 @@ from drafting import Drafter
 from config import (SCORE_THRESHOLD, STALE_AFTER_DAYS,
                     price_within, matches_category)
 from search_config import load_config, InvalidSearchConfigError
+from equipment_category import tag_listing
 from premium import buyers_premium, cap_reached, describe
 from run_stats import record_run_stats
 import credentials
@@ -99,6 +101,10 @@ def run_scan(record_verdicts: bool = False):
     if not telegram.is_configured:
         print("   ⚠️ TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set in .env — Telegram alerts will be skipped.")
 
+    ironvalue = IronValueClient()
+    if not ironvalue.is_configured:
+        print("   ⚠️ IronValue is not configured — listings will have no valuation shown.")
+
     cities = ", ".join(f"{c['city']}, {c['state']}" for c in config.search_cities)
     est = config.cost_estimate()
     print(f"📥 Seeding from: {cities}")
@@ -113,7 +119,7 @@ def run_scan(record_verdicts: bool = False):
     # all run through the SAME pipeline the dashboard uses.
     try:
         stats = run_fetch_and_score(
-            provider, store, None,
+            provider, store, ironvalue,
             telegram=telegram, odoo=odoo, drafter=drafter,
             config=config, on_alert=print_alert,
             record_verdicts=record_verdicts,
@@ -182,6 +188,7 @@ def dry_run_mode():
     print(f"📋 Found {len(listings)} active listings.")
 
     identified = 0
+    categorized = 0
     for listing in listings:
         listing_id = listing.get("id")
         text = (listing.get("title") or "") + " " + (listing.get("description") or "")
@@ -196,14 +203,26 @@ def dry_run_mode():
         # listing with a recognisable brand. Nothing is substituted for
         # the deleted estimate; the parsed facts are simply refreshed.
         store.update_parsed(listing_id, parsed)
+
+        # Backfill/refresh equipment_category from the title/description
+        # already on disk — no re-scrape needed. tag_listing() mutates a
+        # dict in place, so pass a throwaway copy of just the text fields
+        # rather than the stored listing itself.
+        category = tag_listing({"title": listing.get("title"),
+                                 "description": listing.get("description")})
+        store.update_equipment_category(listing_id, category)
+        if category != "unknown":
+            categorized += 1
+
         score, reasons = compute_score(
             listing,
             price_min=config.price_min, price_max=config.price_max,
         )
         store.update_score(listing_id, score, reasons)
-        print(f"   {listing.get('title')[:30]}... → {score}/100")
+        print(f"   {listing.get('title')[:30]}... → {score}/100 [{category}]")
     print(f"✅ Dry run complete. {identified}/{len(listings)} listings had a "
-          f"recognisable make parsed from their own text.")
+          f"recognisable make parsed from their own text. "
+          f"{categorized}/{len(listings)} tagged with a known equipment category.")
 
 def clean_dataset_mode():
     """Remove already-stored listings outside the ACTIVE CONFIG's price
@@ -243,7 +262,7 @@ def add_user_mode(username: str, admin: bool) -> int:
     """
     import getpass
 
-    from users import ROLE_ADMIN, ROLE_USER, UserError, UserStore
+    from users import ROLE_ADMIN, ROLE_REP, UserError, UserStore
 
     store = UserStore()
     if store.count() == 0 and not admin:
@@ -259,7 +278,7 @@ def add_user_mode(username: str, admin: bool) -> int:
 
     try:
         user = store.create(username=username, password=password,
-                            role=ROLE_ADMIN if admin else ROLE_USER)
+                            role=ROLE_ADMIN if admin else ROLE_REP)
     except UserError as e:
         print(f"❌ {e}")
         return 1
@@ -370,4 +389,3 @@ if __name__ == "__main__":
         # stage on the instance, which is what the operator needs.
         print(f"\n❌ {e}\n")
         sys.exit(3)
-    

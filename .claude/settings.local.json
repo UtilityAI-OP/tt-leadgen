@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_frontend.py::test_a_scan_with_no_search_config_is_refused_with_a_reason tests/test_frontend.py::test_an_odoo_error_on_the_setup_page_is_reported_not_raised -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_frontend.py::test_a_scan_with_no_search_config_is_refused_with_a_reason -v)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_frontend.py::test_a_scan_with_no_search_config_is_refused_with_a_reason -v -s)",
+      "Bash(.venv/Scripts/python.exe -c ' *)",
+      "Bash(.venv/Scripts/python.exe -m pytest tests/test_frontend.py::test_an_odoo_error_on_the_setup_page_is_reported_not_raised -v -s)"
+    ]
+  }
+}

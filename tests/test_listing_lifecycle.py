@@ -23,7 +23,7 @@ from store import Store
 
 
 class FakeValuer:
-    def valuate(self, make, model, hours, year):
+    def get_valuation(self, listing):
         return {"value": 20000.0, "approx": False}
 
 
