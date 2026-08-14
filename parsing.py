@@ -20,6 +20,19 @@ BRAND_KEYWORDS = {
     "zetor": "Zetor",
     "same": "SAME",
     "deutz": "Deutz-Fahr",
+    "caterpillar": "Caterpillar",
+    "farmall": "Farmall",
+    "ih": "International Harvester",
+    "jd": "John Deere",
+    "bobcat": "Bobcat",
+    "kioti": "Kioti",
+    "terex": "Terex",
+    "genie": "Genie",
+    "hagie": "Hagie",
+    "rogator": "RoGator",
+    "timpte": "Timpte",
+    "batco": "Batco",
+    "agrimetal": "Agrimetal",
 }
 
 # Short/ambiguous brand keywords that collide with common English words
