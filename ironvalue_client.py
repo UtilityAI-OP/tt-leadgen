@@ -42,6 +42,17 @@ import settings
 
 TIMEOUT = 10.0
 
+# Why a listing does or does not have a valuation. get_valuation() folds
+# all four failure cases into None for scoring's benefit; these keep them
+# distinct for the operator, who does need to tell "nobody configured the
+# key" apart from "IronValue has never seen this machine".
+OK = "ok"
+NOT_CONFIGURED = "not_configured"      # IRONVALUE_API_URL/KEY absent
+INSUFFICIENT_DATA = "insufficient_data"  # no make/model/year to ask with
+NO_COMPARABLES = "no_comparables"      # IronValue answered: nothing to compare
+LOOKUP_FAILED = "lookup_failed"        # network error, 5xx, unparseable JSON
+NOT_CHECKED = "not_checked"            # never attempted for this listing
+
 
 def is_configured() -> bool:
     # Only URL + API key are confirmed required for /valuations (see
@@ -127,13 +138,15 @@ def _build_request(listing: Dict) -> Optional[Dict]:
 
     return body
 
-    # `condition` deliberately NOT sent. IronValue's API only accepts
-    # exactly 'poor'/'fair'/'good'/'excellent' (confirmed via a real 422
-    # on 2026-08-08), but what we have is free text from the seller's own
-    # listing (e.g. "Used - like new") with no reliable mapping onto
-    # those four categories. Guessing a mapping risks silently
-    # misrepresenting the machine's condition to the valuation, which is
-    # worse than just omitting an optional field.
+
+def missing_facts(listing: Dict) -> list:
+    """Which of the three required facts this listing lacks.
+
+    Named so the UI can say "no valuation: we don't know the year"
+    rather than showing an unexplained blank.
+    """
+    required = (("make", "make"), ("model", "model"), ("year", "year"))
+    return [label for key, label in required if not listing.get(key)]
 
 
 class IronValueClient:
@@ -158,12 +171,36 @@ class IronValueClient:
         valuation input — because a caller should not have to
         distinguish "IronValue said nothing" from "we never asked".
         """
+        return self.get_valuation_outcome(listing)["response"]
+
+    def get_valuation_outcome(self, listing: Dict) -> Dict:
+        """The same call, but reporting WHY as well as what.
+
+        Returns {"response": <ValuationResponse dict or None>,
+                 "status": one of the module constants,
+                 "detail": a human sentence or None}.
+
+        `get_valuation` remains the scoring path's entry point and still
+        collapses every failure to None, because scoring genuinely does
+        not care why there is no number. The operator does: a blank
+        valuation column that means "the API key was never set" and one
+        that means "IronValue has no comparable sales for a 1974
+        Farmall" require completely different actions, and rendering
+        both as an em-dash was the actual defect. Nothing here invents,
+        substitutes or derives a value in any branch.
+        """
         if not self.is_configured:
-            return None
+            return {"response": None, "status": NOT_CONFIGURED,
+                    "detail": "IRONVALUE_API_URL / IRONVALUE_API_KEY are "
+                              "not set on this deployment."}
 
         body = _build_request(listing)
         if body is None:
-            return None
+            missing = missing_facts(listing)
+            return {"response": None, "status": INSUFFICIENT_DATA,
+                    "detail": "IronValue needs make, model and year; this "
+                              "listing's text gave no "
+                              + ", ".join(missing) + "."}
 
         url = settings.get("IRONVALUE_API_URL").rstrip("/") + "/valuations"
         try:
@@ -173,21 +210,86 @@ class IronValueClient:
             self._log(f"   \u26a0\ufe0f IronValue call failed for listing "
                       f"{listing.get('id')}: {exc}. Continuing without a "
                       f"valuation.")
-            return None
+            return {"response": None, "status": LOOKUP_FAILED,
+                    "detail": f"Could not reach IronValue: {exc}"}
 
         if resp.status_code == 404:
             # No comparable data for this machine. Not an error.
-            return None
+            return {"response": None, "status": NO_COMPARABLES,
+                    "detail": "IronValue has no comparable sales for this "
+                              "machine."}
         if not resp.ok:
             self._log(f"   \u26a0\ufe0f IronValue returned {resp.status_code} for "
                       f"listing {listing.get('id')}: {resp.text[:200]}. "
                       f"Continuing without a valuation.")
-            return None
+            return {"response": None, "status": LOOKUP_FAILED,
+                    "detail": f"IronValue returned HTTP {resp.status_code}."}
 
         try:
-            return resp.json()
+            parsed = resp.json()
         except ValueError:
             self._log(f"   \u26a0\ufe0f IronValue returned unparseable JSON for "
                       f"listing {listing.get('id')}. Continuing without a "
                       f"valuation.")
-            return None
+            return {"response": None, "status": LOOKUP_FAILED,
+                    "detail": "IronValue returned a response that was not "
+                              "JSON."}
+
+        # A 200 carrying no usable estimate is IronValue saying it has
+        # nothing, not a number we may fill in from somewhere else.
+        if not isinstance(parsed, dict) or not isinstance(
+                parsed.get("estimate"), (int, float)):
+            return {"response": parsed if isinstance(parsed, dict) else None,
+                    "status": NO_COMPARABLES,
+                    "detail": "IronValue answered without an estimate for "
+                              "this machine."}
+
+        return {"response": parsed, "status": OK, "detail": None}
+
+def listing_valuation_state(listing: Dict, configured: Optional[bool] = None) -> Dict:
+    """What the UI should show in this listing's valuation cell.
+
+    Returns {"state", "estimate", "message"}. There is deliberately no
+    branch that produces a number the API did not return: when there is
+    no estimate, the caller gets a state and a sentence explaining it,
+    and renders that instead of a blank. A previous version of this
+    module fabricated valuations from a hand-typed table and nearly sent
+    19 sellers invented figures under IronValue's trademark; nothing
+    here derives, defaults or estimates.
+    """
+    iv = listing.get("ironvalue")
+    if isinstance(iv, dict) and isinstance(iv.get("estimate"), (int, float)):
+        return {"state": OK, "estimate": iv["estimate"], "message": ""}
+
+    stored = listing.get("ironvalue_status")
+    if stored in (NOT_CONFIGURED, INSUFFICIENT_DATA, NO_COMPARABLES,
+                  LOOKUP_FAILED):
+        return {"state": stored, "estimate": None,
+                "message": _MESSAGES[stored](listing)}
+
+    # No status recorded. Distinguish "we never asked" from "the key is
+    # missing so we never could" — both render blank today, and they
+    # need different actions from the operator.
+    if configured is False:
+        return {"state": NOT_CONFIGURED, "estimate": None,
+                "message": _MESSAGES[NOT_CONFIGURED](listing)}
+    if missing_facts(listing):
+        return {"state": INSUFFICIENT_DATA, "estimate": None,
+                "message": _MESSAGES[INSUFFICIENT_DATA](listing)}
+    return {"state": NOT_CHECKED, "estimate": None,
+            "message": "Not looked up yet — runs on the next scan."}
+
+
+_MESSAGES = {
+    NOT_CONFIGURED: lambda l: ("IronValue is not configured on this "
+                               "deployment (IRONVALUE_API_URL / "
+                               "IRONVALUE_API_KEY are unset)."),
+    INSUFFICIENT_DATA: lambda l: (
+        "IronValue needs make, model and year; this listing's text gave "
+        "no " + ", ".join(missing_facts(l) or ["usable details"]) + "."),
+    NO_COMPARABLES: lambda l: ("IronValue has no comparable sales for this "
+                               "machine."),
+    LOOKUP_FAILED: lambda l: ("The IronValue lookup failed. This is a fault, "
+                              "not a missing valuation — it retries on the "
+                              "next scan."),
+}

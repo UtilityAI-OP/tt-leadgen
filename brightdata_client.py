@@ -2,6 +2,7 @@ import time
 import json
 import requests
 
+import image_cache
 import settings
 import snapshot_ledger
 from exceptions import ScanAborted, MissingSearchConfigError
@@ -23,7 +24,15 @@ class BrightDataClient:
             "location": raw.get("location", ""),
             "description": raw.get("description") or raw.get("seller_description") or "",
             "url": raw.get("url", ""),
+            # First photo, kept under the original name so every existing
+            # reader keeps working.
             "image_url": images[0] if images else "",
+            # ALL photos, not just the first. The raw snapshot carries
+            # 5336 images across 975 records (~5.5 each) and this used to
+            # discard every one but images[0]. These are signed fbcdn
+            # URLs with a ~4-day life; image_cache copies the bytes at
+            # scan time and nothing renders from these URLs directly.
+            "image_urls": [u for u in images if u][:image_cache.MAX_IMAGES_PER_LISTING],
             "posted_time": raw.get("listing_date", ""),
             "category": category,
             # Authoritative delisting signal. Bright Data returns this on

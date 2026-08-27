@@ -10,6 +10,8 @@ that wrote unscored records over whatever main.py had produced).
 from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
 
+import image_cache
+import ironvalue_client
 from store import Store
 from crm_routing import handle_qualified_listing
 from scoring import compute_score
@@ -24,6 +26,24 @@ from parsing import parse_tractor_data as _parse_for_year
 from search_config import load_config
 from contact_status import (is_actioned, current_state as current_contact_state,
                             contacted_entry)
+
+
+def _valuation_outcome(valuer, listing) -> Dict:
+    """Ask a valuer for its result AND the reason for it.
+
+    `valuer` is duck-typed here — the real IronValueClient, and a good
+    number of test doubles that predate get_valuation_outcome and
+    implement only get_valuation. Falling back keeps every one of those
+    working rather than requiring each to grow a second method, and a
+    double that returns a bare response still yields a correct status.
+    """
+    if hasattr(valuer, "get_valuation_outcome"):
+        return valuer.get_valuation_outcome(listing)
+    response = valuer.get_valuation(listing)
+    return {"response": response,
+            "status": (ironvalue_client.OK if response
+                       else ironvalue_client.NO_COMPARABLES),
+            "detail": None}
 
 
 def _who_actioned(listing) -> str:
@@ -97,8 +117,19 @@ def process_listing(
         # until 2026-08-08; this is its first real use.
         if valuer is not None:
             listing = store.get_listing(listing_id)  # has make/model/year now
-            iv_result = valuer.get_valuation(listing)
-            store.update_ironvalue(listing_id, iv_result)
+            outcome = _valuation_outcome(valuer, listing)
+            store.update_ironvalue(listing_id, outcome["response"],
+                                   status=outcome["status"])
+
+        # Copy the photos NOW, while the signed source URLs are still
+        # valid. Bright Data hands back fbcdn URLs that expire in about
+        # four days; every stored listing checked on 2026-08-20 had an
+        # expired one. Copying at scan time is the only moment the bytes
+        # are reachable. See image_cache.py.
+        listing = store.get_listing(listing_id)
+        image_result = image_cache.prefetch_listing(listing)
+        store.update_images(listing_id, image_result["cached_images"],
+                            image_result["image_status"])
 
         score, reasons = compute_score(
             listing,
@@ -148,6 +179,35 @@ def process_listing(
                     entry_point="pipeline.process_listing",
                 )
                 listing = store.get_listing(listing_id)
+    else:
+        # BACKFILL. Everything above hangs off is_new_or_changed, which
+        # is only true for a brand-new listing or a price change. A
+        # listing that was stored before valuations/photo-copying
+        # existed is neither, so it would never be valued and never have
+        # its photos copied — it would sit blank forever while the scan
+        # reported success. That is exactly the state the delivered
+        # store was found in: 431 listings, 0 with a valuation, 0 with a
+        # cached photo.
+        #
+        # Deliberately narrow: each backfill runs only if that listing
+        # has never had the thing done at all, so a re-seen listing
+        # costs no extra API calls once it is filled in.
+        text = listing.get("title", "") + " " + listing.get("description", "")
+        if not listing.get("make") and not listing.get("model"):
+            store.update_parsed(listing_id, parse_tractor_data(text))
+            listing = store.get_listing(listing_id)
+
+        if valuer is not None and not listing.get("ironvalue_checked_at"):
+            outcome = _valuation_outcome(valuer, listing)
+            store.update_ironvalue(listing_id, outcome["response"],
+                                   status=outcome["status"])
+
+        if not listing.get("cached_images"):
+            image_result = image_cache.prefetch_listing(listing)
+            store.update_images(listing_id, image_result["cached_images"],
+                                image_result["image_status"])
+
+        listing = store.get_listing(listing_id)
 
     return listing, is_new_or_changed
 

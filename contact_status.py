@@ -54,14 +54,35 @@ STATES = (NEW, CONTACTED, RESPONDED, DEAD)
 
 # The permitted moves. Deliberately narrow.
 #
-# NEW is not reachable from anywhere: once a seller has been contacted,
-# that fact is permanent and there is no "un-contact" transition. This is
-# the mechanism behind requirement (c) — a contacted listing never
-# resurfaces for anyone — and making it a property of the state machine
-# rather than a filter somewhere means no future filter can undo it.
+# CONTACTED -> NEW ("un-approach") was added at the client's explicit
+# request. IT REVERSES A PRIOR DESIGN DECISION, recorded here so the
+# reversal is not mistaken for an oversight:
+#
+#   Until now NEW was unreachable from anywhere, so that a contacted
+#   listing could never resurface for anyone. That was the state-machine
+#   mechanism behind requirement (c), chosen precisely because a filter
+#   elsewhere could be undone by a later filter.
+#
+# What the reversal does and does not cost:
+#
+#   * The AUDIT TRAIL is untouched. contact_history is append-only and
+#     stays that way — un-approaching appends a CONTACTED->NEW entry
+#     naming who reversed it and when. Nothing is erased, and
+#     contacted_entry() still returns the FIRST contact, so "who
+#     messaged this seller" survives any number of reversals.
+#   * What IS lost is the guarantee that a seller contacted once can
+#     never be re-alerted. is_actioned() reads the CURRENT state, so a
+#     lead moved back to NEW becomes eligible for outreach again. That
+#     is the point of the feature — an operator who marked the wrong row
+#     needs it back — but it means the protection against contacting the
+#     same farmer twice is now procedural, not structural.
+#
+# Only CONTACTED -> NEW is allowed. RESPONDED and DEAD stay terminal in
+# that direction: a seller who has replied has demonstrably been
+# contacted, and no misclick needs undoing there.
 ALLOWED_TRANSITIONS: Dict[str, tuple] = {
     NEW: (CONTACTED, DEAD),
-    CONTACTED: (RESPONDED, DEAD),
+    CONTACTED: (RESPONDED, DEAD, NEW),
     RESPONDED: (DEAD,),
     DEAD: (),
 }
@@ -129,6 +150,68 @@ def contacted_entry(listing: Dict) -> Optional[Dict]:
         if entry.get("to_state") == CONTACTED:
             return entry
     return None
+
+
+def prior_contacts(listing: Dict) -> List[Dict]:
+    """Every past CONTACTED entry, oldest first.
+
+    THIS IS A COMPLIANCE CONTROL, NOT A CONVENIENCE.
+
+    Un-approach (CONTACTED -> NEW, see ALLOWED_TRANSITIONS) removed the
+    structural guarantee that a seller contacted once could never be
+    re-alerted: is_actioned() reads the CURRENT state, so a lead moved
+    back to NEW is eligible for outreach again. This system sends
+    messages to farmers, which carries TCPA/DNC exposure — contacting
+    the same person a second time is a real harm to a real person, not
+    a duplicated row.
+
+    History is append-only, so the evidence of a prior approach survives
+    any number of reversals. This reads it back, and every path that
+    would contact a seller again must consult it first.
+    """
+    return [e for e in history(listing) if e.get("to_state") == CONTACTED]
+
+
+def was_previously_contacted(listing: Dict) -> bool:
+    """True if this seller has been approached before, whatever the
+    CURRENT state says. A lead un-approached back to NEW still returns
+    True here — that is the entire point."""
+    return bool(prior_contacts(listing))
+
+
+def prior_contact_warning(listing: Dict) -> Optional[Dict]:
+    """Who approached this seller before, and when. None if nobody has.
+
+    Returned to the operator BEFORE a second approach is recorded, so
+    the decision to contact someone twice is made deliberately by a
+    named person rather than by a misclick.
+    """
+    entries = prior_contacts(listing)
+    if not entries:
+        return None
+    first, last = entries[0], entries[-1]
+
+    def _describe(entry):
+        return {
+            "by": entry.get("display_name") or entry.get("username") or "someone",
+            "at": entry.get("at"),
+            "via": entry.get("source"),
+        }
+
+    return {
+        "times_contacted": len(entries),
+        "first": _describe(first),
+        "most_recent": _describe(last),
+        "message": (
+            f"This seller has already been approached "
+            f"{len(entries)} time(s). First by "
+            f"{_describe(first)['by']} at {first.get('at')}"
+            + (f" (via {first.get('source')})" if first.get("source") else "")
+            + ". Contacting the same person again may breach TCPA/DNC "
+              "rules. Approach again only if you are sure this is a "
+              "different conversation."
+        ),
+    }
 
 
 def build_entry(from_state: str, to_state: str, user, source: str,
