@@ -9,7 +9,8 @@ from typing import Dict
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               RedirectResponse)
 from pydantic import BaseModel
 import uvicorn
 from listing_provider import ListingProvider
@@ -18,6 +19,8 @@ from telegram_client import TelegramClient
 from odoo_client import OdooClient, OdooStageError
 from drafting import Drafter
 from ironvalue_client import IronValueClient
+import ironvalue_client
+import image_cache
 from pipeline import run_fetch_and_score
 from exceptions import ScanAborted
 from config import REFRESH_INTERVAL_MINUTES
@@ -546,8 +549,39 @@ async def api_set_contact_status(listing_id: str, request: Request,
     The actor is taken from the SESSION, never from the request body. A
     caller cannot act on someone else's behalf, which is the property
     that makes the attribution trail worth anything.
+
+    RE-APPROACH GATE
+    ----------------
+    Approaching a seller who has been approached before is refused with
+    409 unless the caller passes {"confirm_reapproach": true}.
+
+    This exists because un-approach (CONTACTED -> NEW) removed the
+    structural guarantee that a contacted seller could never be
+    re-alerted. This system messages farmers; a second unsolicited
+    contact carries TCPA/DNC exposure and is a real harm to a real
+    person. The gate makes the second approach a deliberate act by a
+    named operator who has been shown who contacted them and when,
+    rather than something that happens by misclick.
+
+    The refusal carries the prior-contact detail so the client can show
+    it. It is enforced HERE, on the server, not only in the browser —
+    the Telegram path and any future caller hit the same gate.
     """
     payload = await request.json()
+
+    if payload.get("state") == contact_status.CONTACTED:
+        listing = _store.get_listing(listing_id)
+        if listing is None:
+            return JSONResponse(content={"error": "No such listing."},
+                                status_code=404)
+        warning = contact_status.prior_contact_warning(listing)
+        if warning and not payload.get("confirm_reapproach"):
+            return JSONResponse(
+                content={"error": warning["message"],
+                         "requires_confirmation": True,
+                         "prior_contact": warning},
+                status_code=409)
+
     try:
         entry = _store.record_contact_transition(
             listing_id,
@@ -555,10 +589,102 @@ async def api_set_contact_status(listing_id: str, request: Request,
             user=user,
             source=contact_status.SOURCE_DASHBOARD,
             note=payload.get("note"),
+            # The store refuses a re-approach by default; the check
+            # above has already shown this operator who was contacted
+            # and when, so an explicit confirmation passes it through.
+            allow_reapproach=bool(payload.get("confirm_reapproach")),
         )
     except contact_status.InvalidTransition as e:
         return JSONResponse(content={"error": str(e)}, status_code=409)
     return JSONResponse(content={"ok": True, "entry": entry})
+
+
+@app.post("/api/listings/{listing_id}/unapproach")
+def api_unapproach(listing_id: str, user=Depends(require_user)):
+    """Reverse an approach: move CONTACTED back to NEW.
+
+    Added at the client's request, alongside auto-archive-on-approach.
+    Marking a lead approached now archives it, so an operator who
+    clicked the wrong row needs one action that puts it back — this is
+    that action, and store.record_contact_transition reverses the
+    auto-archive in the same lock.
+
+    The reversal is ATTRIBUTED and APPENDED, never erased: the history
+    keeps the original CONTACTED entry and gains a CONTACTED->NEW entry
+    naming whoever undid it. See contact_status.ALLOWED_TRANSITIONS for
+    why this transition exists and what it costs.
+
+    A listing archived by hand is NOT restored by this — only an archive
+    this system applied on approach. Un-approaching is not a general
+    unarchive; /api/listings/{id}/unarchive is.
+    """
+    try:
+        entry = _store.record_contact_transition(
+            listing_id,
+            to_state=contact_status.NEW,
+            user=user,
+            source=contact_status.SOURCE_DASHBOARD,
+            note="Un-approached from the dashboard.",
+        )
+    except contact_status.InvalidTransition as e:
+        return JSONResponse(content={"error": str(e)}, status_code=409)
+    return JSONResponse(content={"ok": True, "entry": entry})
+
+
+@app.get("/media/listing/{listing_id}/{index}")
+def api_listing_image(listing_id: str, index: int, user=Depends(require_user)):
+    """Serve OUR copy of a listing photo.
+
+    Nothing in the UI points at fbcdn any more. Those URLs are signed
+    and expire in about four days, which is why every photo in the
+    delivered store was broken: the browser was hotlinking a URL that
+    had died weeks earlier, with no onerror handler, so it rendered as
+    an empty box.
+
+    This serves the bytes copied at scan time (image_cache). If we have
+    no copy, it returns a JSON error naming WHY rather than a bare 404,
+    so the caller can show the reason instead of a blank.
+
+    Falling back to fetching the source URL on demand would be pointless
+    here — if we have no copy, the signed URL that would have produced
+    one has almost certainly expired too.
+    """
+    listing = _store.get_listing(listing_id)
+    if listing is None:
+        return JSONResponse(content={"error": "No such listing."},
+                            status_code=404)
+
+    state = image_cache.listing_image_state(listing)
+    ids = state["ids"]
+    if not ids or index < 0 or index >= len(ids):
+        return JSONResponse(
+            content={"error": state["message"] or "No photo available.",
+                     "state": state["state"]},
+            status_code=404)
+
+    path = image_cache.path_for_id(ids[index])
+    if not path or not os.path.exists(path):
+        return JSONResponse(
+            content={"error": "Photo copy is missing from storage.",
+                     "state": image_cache.FETCH_FAILED},
+            status_code=404)
+
+    # Our own copies are immutable and content-addressed, so they can be
+    # cached hard by the browser.
+    #
+    # nosniff + an inline Content-Disposition are belt and braces on top
+    # of image_cache.ALLOWED_CONTENT_TYPES, which already refuses to
+    # store anything but jpg/png/webp/gif (notably NOT svg, which is
+    # script-bearing). Together they mean a stored file cannot be
+    # content-sniffed into executing as HTML in our own origin, and the
+    # filename a browser would save is our 40-hex cache id rather than
+    # anything the source host chose.
+    return FileResponse(path, headers={
+        "Cache-Control": "public, max-age=604800, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition":
+            'inline; filename="%s"' % os.path.basename(path),
+    })
 
 
 @app.post("/api/listings/{listing_id}/push_crm")
@@ -626,12 +752,21 @@ class BulkIdsBody(BaseModel):
 
 
 @app.post("/api/listings/{listing_id}/archive")
-def api_archive_listing(listing_id: str, body: ReasonBody,
+def api_archive_listing(listing_id: str, body: ReasonBody = ReasonBody(),
                         user=Depends(require_manager)):
     """Soft-archive a listing: hidden from the workable list, can never
     alert or push to CRM again, until unarchived. Never deletes the
-    record — see store.archive_listing. Requires a reason, same
-    convention as admin_config's operational-setting changes.
+    record — see store.archive_listing.
+
+    NO REASON IS REQUIRED. The 10-character minimum this endpoint used to
+    enforce was removed at the client's request: archiving is a routine
+    tidying action, not an operational setting change, and demanding a
+    sentence for it made operators type filler. Who archived it and when
+    are still recorded on every archive; `reason` is now accepted if sent
+    and simply stored as null if not.
+
+    `body` remains optional-but-typed rather than being deleted, so any
+    caller still POSTing {"reason": "..."} keeps working.
 
     Fixed 2026-08-08: the body parameter was previously a bare `dict`,
     which FastAPI does not reliably parse as a JSON request body,
@@ -640,11 +775,7 @@ def api_archive_listing(listing_id: str, body: ReasonBody,
     'Network error' instead of the real cause. A proper pydantic model
     (ReasonBody) fixes this.
     """
-    reason = body.reason.strip()
-    if len(reason) < 10:
-        return JSONResponse(
-            content={"error": "A reason of at least 10 characters is required."},
-            status_code=400)
+    reason = (body.reason or "").strip() or None
     ok = _store.archive_listing(listing_id, user, reason)
     if not ok:
         return JSONResponse(content={"error": "No such listing."}, status_code=404)
@@ -703,46 +834,63 @@ def api_bulk_delete_listings(body: BulkIdsBody, user=Depends(require_manager)):
     return JSONResponse(content={"ok": True, "deleted": deleted, "missing": missing})
 
 
-def _is_seller_excluded(listing: Dict, excluded_sellers_lower: list) -> bool:
-    """Check if a listing's seller is in the excluded list.
-    
-    Checks seller_name field (case-insensitive) and also searches the
-    description for seller name patterns.
+def normalise_seller(name) -> str:
+    """Canonical form of a seller name for comparison.
+
+    Case-folded, with runs of whitespace collapsed, so "Bob's  Equipment"
+    and "bob's equipment" are the same seller and a stray double space
+    typed into the admin field does not silently stop matching.
     """
-    seller_name = listing.get("seller_name", "")
-    if seller_name:
-        seller_lower = seller_name.lower()
-        for excluded in excluded_sellers_lower:
-            if excluded in seller_lower or seller_lower in excluded:
-                return True
-    
-    # Also check description for common seller name patterns
-    description = listing.get("description", "")
-    if description:
-        description_lower = description.lower()
-        for excluded in excluded_sellers_lower:
-            # Match patterns like "John Smith" or variations
-            if excluded in description_lower:
-                return True
-    
-    return False
+    if not name:
+        return ""
+    return " ".join(str(name).split()).casefold()
+
+
+def _is_seller_excluded(listing: Dict, excluded_sellers_normalised) -> bool:
+    """Is this listing's seller on the excluded list?
+
+    IDENTITY ONLY. This deliberately does NOT search the description.
+    The previous version did, with a bidirectional substring test:
+
+        if excluded in seller_lower or seller_lower in excluded
+
+    which meant excluding a seller called "Kyle" dropped every listing
+    whose description merely mentioned "kyle", and the reversed arm made
+    a short entry match almost everything. Exclusion is a statement about
+    WHO posted a listing, so it is decided on the seller field alone and
+    compared whole, never as a substring.
+
+    `seller_name` is unpopulated on the delivered snapshot, so this
+    correctly excludes nothing there rather than guessing from prose.
+    """
+    seller = normalise_seller(listing.get("seller_name"))
+    if not seller:
+        return False
+    return seller in excluded_sellers_normalised
+
+
+def _apply_seller_exclusion(listings):
+    """Drop listings posted by an excluded seller.
+
+    Applied at every point lead rows leave the server, so the filter can
+    never again be live on one endpoint and absent from the one the UI
+    actually loads.
+    """
+    excluded = admin_config.excluded_seller_names()
+    if not excluded:
+        return listings
+    normalised = {normalise_seller(n) for n in excluded}
+    normalised.discard("")
+    if not normalised:
+        return listings
+    return [l for l in listings if not _is_seller_excluded(l, normalised)]
 
 
 @app.get("/api/listings/workable")
 def api_workable(user=Depends(require_user)):
     """Active listings nobody has acted on. The team's working list.
     Excludes any listings from sellers on the excluded list."""
-    listings = _store.get_workable_listings()
-    
-    # Filter out excluded sellers
-    excluded_sellers = admin_config.excluded_seller_names()
-    if excluded_sellers:
-        excluded_lower = [name.lower() for name in excluded_sellers]
-        listings = [
-            listing for listing in listings
-            if not _is_seller_excluded(listing, excluded_lower)
-        ]
-    
+    listings = _apply_seller_exclusion(_store.get_workable_listings())
     return JSONResponse(content={"count": len(listings), "listings": listings})
 
 # Embedded sample data (fallback)
@@ -802,12 +950,49 @@ SAMPLE_DATA = [
     }
 ]
 
+def _annotate_states(listings):
+    """Attach an explicit reason to every valuation and photo.
+
+    THE RULE THIS ENFORCES: no data-source failure reaches the browser as
+    a null for the UI to render as an empty cell. Each listing leaves
+    here carrying `valuation_state` and `image_state`, each of which
+    names which situation applies and carries a sentence saying so.
+
+    Computed server-side rather than in the browser because only the
+    server knows whether IronValue is configured at all — the single
+    most useful distinction for the operator, and one the client could
+    never work out from a null.
+    """
+    configured = _ironvalue.is_configured
+    for listing in listings:
+        if not isinstance(listing, dict):
+            continue
+        listing["valuation_state"] = ironvalue_client.listing_valuation_state(
+            listing, configured=configured)
+        listing["image_state"] = image_cache.listing_image_state(listing)
+        # Survives un-approach, because contact_history does. A lead
+        # moved back to NEW still shows that this seller has been
+        # messaged before — see contact_status.prior_contacts.
+        listing["prior_contact"] = contact_status.prior_contact_warning(listing)
+    return listings
+
+
 @app.get("/data/listings.json")
 def get_listings():
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                if isinstance(data, list):
+                    # Seller exclusion belongs HERE, not only on
+                    # /api/listings/workable. loadData() in the page below
+                    # fetches these /data routes, and nothing in the UI
+                    # calls workable at all — so the filter used to live
+                    # solely on the endpoint nobody called, and an admin
+                    # could exclude a seller and still see every listing
+                    # they had posted, in the main table, on every poll.
+                    data = _apply_seller_exclusion(data)
+                    data = _annotate_states(data)
                 return JSONResponse(content=data)
         except Exception as exc:
             return JSONResponse(content={"error": f"Unable to read cached listings: {exc}"}, status_code=500)
@@ -1084,6 +1269,16 @@ def get_live_listings():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                if isinstance(data, list):
+                    # Seller exclusion belongs HERE, not only on
+                    # /api/listings/workable. loadData() in the page below
+                    # fetches these /data routes, and nothing in the UI
+                    # calls workable at all — so the filter used to live
+                    # solely on the endpoint nobody called, and an admin
+                    # could exclude a seller and still see every listing
+                    # they had posted, in the main table, on every poll.
+                    data = _apply_seller_exclusion(data)
+                    data = _annotate_states(data)
                 return JSONResponse(content=data)
         except Exception as exc:
             return JSONResponse(content={"error": f"Unable to read cached listings: {exc}"}, status_code=500)
@@ -1468,7 +1663,7 @@ async def dashboard(user=Depends(require_user)):
         }
         .table-header {
             display: grid;
-            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 90px 200px;
+            grid-template-columns: 100px 64px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 128px 200px;
             padding: 10px 16px;
             background: #f0ebdc;
             border-bottom: 1px solid #ddd6c4;
@@ -1480,7 +1675,7 @@ async def dashboard(user=Depends(require_user)):
         }
         .table-row {
             display: grid;
-            grid-template-columns: 100px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 90px 200px;
+            grid-template-columns: 100px 64px minmax(0, 2fr) 1fr 1fr 1fr 1fr 130px 128px 128px 200px;
             padding: 12px 16px;
             border-bottom: 1px solid #eee9db;
             border-left: 4px solid #8c8672;
@@ -1523,7 +1718,10 @@ async def dashboard(user=Depends(require_user)):
             font-size: 13px;
             font-weight: 600;
         }
-        .table-row .value-col {
+        /* Buyer's premium. Renamed from .value-col, which was left over
+           from a deleted "estimated market value" column and no longer
+           described what it holds. */
+        .table-row .premium-col {
             font-family: 'IBM Plex Mono', monospace;
             font-size: 13px;
             color: #5a5647;
@@ -1534,13 +1732,68 @@ async def dashboard(user=Depends(require_user)):
             color: #5a5647;
             cursor: help;
         }
-        .table-row .delta-col {
+        /* Equipment category. Renamed from .delta-col, left over from a
+           deleted "delta vs estimated value" column. */
+        .table-row .category-col {
             font-family: 'IBM Plex Mono', monospace;
             font-size: 13px;
             font-weight: 700;
         }
-        .table-row .delta-col.positive { color: #2f5d34; }
-        .table-row .delta-col.negative { color: #8c3222; }
+
+        /* A valuation we do not have is never blank — it renders as a
+           short label saying which situation applies, with the full
+           sentence on hover. See ironvalue_client.listing_valuation_state. */
+        .missing-note {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
+            padding: 2px 6px;
+            border-radius: 3px;
+            cursor: help;
+            white-space: nowrap;
+        }
+        .missing-note.not_configured { background: #f6e2d4; color: #8c3222; }
+        .missing-note.lookup_failed  { background: #f6e2d4; color: #8c3222; }
+        .missing-note.insufficient_data { background: #efead9; color: #7a6a3a; }
+        .missing-note.no_comparables { background: #efead9; color: #8c8672; }
+        .missing-note.not_checked    { background: #eee9db; color: #8c8672; }
+        .missing-note.blocked_url    { background: #efead9; color: #8c8672; }
+        .missing-note.source_gone    { background: #efead9; color: #8c8672; }
+        .missing-note.fetch_failed   { background: #f6e2d4; color: #8c3222; }
+        .missing-note.not_fetched    { background: #eee9db; color: #8c8672; }
+        .missing-note.no_source      { background: #eee9db; color: #8c8672; }
+        .missing-note.not_an_image   { background: #f6e2d4; color: #8c3222; }
+
+        /* Photo thumbnail in the row. Serves OUR copy via /media/listing;
+           never fbcdn. */
+        .table-row .photo-col {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .row-thumb {
+            width: 52px;
+            height: 40px;
+            object-fit: cover;
+            border-radius: 3px;
+            border: 1px solid #e0d9c4;
+            background: #f3efe2;
+        }
+        .row-thumb-missing {
+            width: 52px;
+            height: 40px;
+            border-radius: 3px;
+            border: 1px dashed #c9c0a6;
+            background: #f3efe2;
+            color: #8c8672;
+            font-size: 15px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: help;
+        }
+
         .table-row .status-badge {
             font-family: 'IBM Plex Mono', monospace;
             font-size: 10.5px;
@@ -1548,9 +1801,46 @@ async def dashboard(user=Depends(require_user)):
             letter-spacing: 0.04em;
             padding: 3px 9px;
             border-radius: 3px;
+            cursor: help;
         }
+        /* The two lifecycle states, renamed for a non-technical reader.
+           `active: true` in the data model means "we still believe this
+           machine is for sale"; `active: false` means it is not. The
+           class names keep the data-model words so the CSS still matches
+           the field; only the LABELS changed. */
         .status-badge.active { background: #e4ede1; color: #2f5d34; }
         .status-badge.inactive { background: #efead9; color: #8c8672; }
+
+        /* A lead whose seller has been approached before. Deliberately
+           the loudest thing in the row: re-contacting the same farmer
+           carries TCPA/DNC exposure. */
+        .action-btn.reapproach-warn {
+            background: #8c3222;
+            border-color: #8c3222;
+            color: #fbf9f1;
+            font-weight: 700;
+        }
+        .prior-contact-panel {
+            margin-top: 10px;
+            padding: 12px 14px;
+            border: 1px solid #8c3222;
+            border-left-width: 4px;
+            border-radius: 4px;
+            background: #f9ece6;
+            font-size: 12px;
+            color: #5a2318;
+            line-height: 1.65;
+        }
+        .prior-contact-panel b { color: #8c3222; }
+
+        .state-legend {
+            font-family: 'IBM Plex Mono', monospace;
+            font-size: 10.5px;
+            color: #8c8672;
+            margin-top: 10px;
+            line-height: 1.7;
+        }
+        .state-legend b { color: #5a5647; }
 
         .table-row .contact-col {
             font-family: 'IBM Plex Mono', monospace;
@@ -1693,6 +1983,38 @@ async def dashboard(user=Depends(require_user)):
             cursor: zoom-in;
             border: 1px solid #ddd6c4;
         }
+        /* Secondary photos. Previously every photo but the first was
+           discarded at capture; image_cache now keeps up to 6. */
+        .drawer .gallery-strip {
+            display: flex;
+            gap: 6px;
+            margin-top: 6px;
+            overflow-x: auto;
+            padding-bottom: 4px;
+        }
+        .drawer .gallery-thumb {
+            width: 72px;
+            height: 56px;
+            object-fit: cover;
+            border-radius: 3px;
+            border: 1px solid #ddd6c4;
+            cursor: zoom-in;
+            flex: 0 0 auto;
+        }
+        .drawer .drawer-photo-missing {
+            margin-top: 10px;
+            padding: 14px;
+            border: 1px dashed #c9c0a6;
+            border-radius: 4px;
+            background: #f7f4e9;
+            font-size: 12px;
+            color: #5a5647;
+            line-height: 1.6;
+        }
+        .drawer .drawer-photo-missing .missing-note {
+            display: inline-block;
+            margin-bottom: 6px;
+        }
         .drawer .listing-link {
             display: inline-flex;
             align-items: center;
@@ -1816,7 +2138,7 @@ async def dashboard(user=Depends(require_user)):
             .container { padding: 0 16px; }
             .header-inner { flex-direction: column; align-items: stretch; }
             .table-header, .table-row {
-                grid-template-columns: 60px 1fr 1fr 1fr 1fr 1fr 100px 90px 70px 150px;
+                grid-template-columns: 60px 56px 1fr 1fr 1fr 1fr 1fr 100px 90px 110px 150px;
                 font-size: 10px;
                 padding: 8px 10px;
             }
@@ -1902,9 +2224,12 @@ async def dashboard(user=Depends(require_user)):
         </div>
         <div class="status-toggle" id="statusToggle">
             <button class="active" data-status="all" onclick="setStatusFilter('all')">All</button>
-            <button data-status="active" onclick="setStatusFilter('active')">Active</button>
-            <button data-status="inactive" onclick="setStatusFilter('inactive')">Inactive</button>
-            <button data-status="archived" onclick="setStatusFilter('archived')">Archived</button>
+            <button data-status="active" onclick="setStatusFilter('active')"
+                    title="The seller's listing is still up, so the machine is believed to be for sale.">Still for sale</button>
+            <button data-status="inactive" onclick="setStatusFilter('inactive')"
+                    title="The seller marked it sold, or the listing has not been seen for 60 days.">Sold or removed</button>
+            <button data-status="archived" onclick="setStatusFilter('archived')"
+                    title="You put this lead aside. It stays here and can be restored at any time.">Put aside</button>
         </div>
         <button class="action-btn" id="bulkDeleteBtn" style="display:none;"
                 onclick="bulkDeleteSelected()">DELETE SELECTED (<span id="bulkDeleteCount">0</span>)</button>
@@ -1914,6 +2239,7 @@ async def dashboard(user=Depends(require_user)):
     <div class="table-wrap">
         <div class="table-header">
             <div>ID</div>
+            <div>PHOTO</div>
             <div>EQUIPMENT</div>
             <div>LISTED</div>
             <div>EST. PREMIUM</div>
@@ -1921,7 +2247,7 @@ async def dashboard(user=Depends(require_user)):
             <div>CATEGORY</div>
             <div>CONTACT</div>
             <div>SCORE</div>
-            <div>STATUS</div>
+            <div>AVAILABILITY</div>
             <div>ACTIONS</div>
         </div>
         <div id="tableBody">
@@ -1930,6 +2256,15 @@ async def dashboard(user=Depends(require_user)):
     </div>
 
     <div class="toast-stack" id="toastStack"></div>
+
+    <!-- The two lifecycle states, spelled out. They used to read
+         ACTIVE/INACTIVE, which says nothing to someone who has not read
+         the data model. -->
+    <div class="state-legend">
+        <b>STILL FOR SALE</b> — the seller's listing is still up, so the machine is believed to be available. Worth approaching.<br>
+        <b>SOLD OR REMOVED</b> — the seller marked it sold, or nobody has seen the listing for 60 days. Not worth approaching.<br>
+        <b>PUT ASIDE</b> — you archived this lead. It is hidden from the working list, never deleted, and can be restored at any time.
+    </div>
 
     <div style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:#8c8672;text-align:center;margin-top:18px;letter-spacing:0.03em;">
         DATA FROM CACHED LISTINGS — <span id="recordCount">0</span> RECORDS SHOWN
@@ -1997,26 +2332,70 @@ function brandOf(l) {
 // presentational convenience for the dashboard — it never writes back to
 // `description`, and it is not wired into `drafting.py`'s outreach
 // messages, which have their own, separately validated content rules.
-const PHONE_REGEX = /(?:\\+?\\d{1,3}[-.\\s]?)?\\(?\\d{2,4}\\)?[-.\\s]?\\d{3,4}[-.\\s]?\\d{3,4}/g;
+//
+// STRICTNESS IS THE POINT. The first version of this matched loose digit
+// runs and was wrong on 4 of the 8 numbers it found across the 431 real
+// listings: it welded a ZIP code to the following line (ZIP 76135 then
+// a newline then 817-237, for a listing whose real number was
+// 817-237-6641), returned an
+// 8-digit stock number as a phone, and truncated 10-digit numbers to 9.
+// A rep dialling a number we invented is worse than a rep seeing no
+// number at all, so every rule below fails closed.
+//
+//   * Separators are space, dot, hyphen and asterisk ONLY — the class
+//     excludes newlines, so a match can never span two lines and join
+//     a postcode to the number beneath it. Asterisk is in the list
+//     because sellers routinely obfuscate a number as 260*432*9438 to
+//     get it past Facebook's filter; it is still held to every rule
+//     below, so it cannot loosen what counts as a valid number.
+//   * Exactly 10 digits, or 11 with a leading country code 1. Not
+//     "7 or more".
+//   * Must not sit inside a longer digit run: a digit either side
+//     disqualifies it, which is what kills the 8-digit stock numbers.
+//   * Must be structurally valid NANP — area code and exchange both
+//     start 2-9, neither is an N11 service code (911, 411, 211...),
+//     and the 555-01xx fictional range is rejected.
+const PHONE_CANDIDATE = /(?:\\+?1[ .\\-*]?)?(?:\\(\\d{3}\\)|\\d{3})[ .\\-*]?\\d{3}[ .\\-*]?\\d{4}/g;
+
+function isValidNanp(digits) {
+    if (digits.length === 11 && digits[0] === '1') digits = digits.slice(1);
+    if (digits.length !== 10) return null;
+    const npa = digits.slice(0, 3);      // area code
+    const nxx = digits.slice(3, 6);      // exchange
+    const line = digits.slice(6);
+    if (npa[0] < '2' || nxx[0] < '2') return null;      // both start 2-9
+    if (npa.slice(1) === '11') return null;             // N11 service code
+    if (nxx.slice(1) === '11') return null;
+    if (nxx === '555' && line.slice(0, 2) === '01') return null;  // fictional
+    return digits;
+}
+
+// Sellers put the number wherever they like — "John Deere 1025R. TLB.
+// 817-237-6641" carries it in the TITLE and nowhere else. Both fields
+// are searched, title first, because a number in the title was typed
+// there deliberately as the contact route. Same validation either way.
+function extractPhoneFrom(listing) {
+    if (!listing) return null;
+    return extractPhone(listing.title) || extractPhone(listing.description);
+}
 
 function extractPhone(text) {
     if (!text) return null;
-    const matches = text.match(PHONE_REGEX);
-    if (!matches) return null;
-    // Prefer the match with the most digits — short digit runs ("2026",
-    // a model year; "200" from an engagement/measurement string) match
-    // the pattern too, so the longest digit run is the best guess at an
-    // actual phone number rather than an incidental number in the text.
-    let best = null;
-    let bestDigits = 0;
-    for (const m of matches) {
-        const digits = m.replace(/\\D/g, '').length;
-        if (digits >= 7 && digits > bestDigits) {
-            best = m.trim();
-            bestDigits = digits;
-        }
+    PHONE_CANDIDATE.lastIndex = 0;
+    let m;
+    while ((m = PHONE_CANDIDATE.exec(text)) !== null) {
+        const before = m.index > 0 ? text[m.index - 1] : '';
+        const after = text[m.index + m[0].length] || '';
+        // Adjacent digits mean we have grabbed the middle of a longer
+        // number (a VIN, a stock number, a ZIP run). Not a phone.
+        if (/\\d/.test(before) || /\\d/.test(after)) continue;
+        const digits = isValidNanp(m[0].replace(/\\D/g, ''));
+        if (!digits) continue;
+        // One canonical display form, so the column does not show four
+        // different punctuations of the same thing.
+        return '(' + digits.slice(0, 3) + ') ' + digits.slice(3, 6) + '-' + digits.slice(6);
     }
-    return best;
+    return null;
 }
 
 // ----- toast notifications -----
@@ -2037,31 +2416,31 @@ async function archiveListing(id, evt) {
     const btn = evt ? evt.currentTarget : null;
     const isArchived = btn && btn.dataset.archived === 'true';
     if (!isArchived) {
-        const reason = prompt('Reason for archiving this listing (10+ characters):');
-        if (!reason || reason.trim().length < 10) {
-            if (reason !== null) showToast('Reason must be at least 10 characters.', true);
-            return;
-        }
-        if (btn) { btn.disabled = true; btn.textContent = 'ARCHIVING…'; }
+        // No reason is asked for. The 10-character prompt that used to
+        // block this action was removed at the client's request —
+        // putting a lead aside is routine, and demanding a sentence for
+        // it only produced filler text. Who did it and when are still
+        // recorded server-side on every archive.
+        if (btn) { btn.disabled = true; btn.textContent = 'PUTTING ASIDE…'; }
         try {
             const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/archive`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ reason: reason.trim() })
+                body: JSON.stringify({})
             });
             const data = await resp.json();
             if (!resp.ok) {
-                showToast(data.error || 'Could not archive listing.', true);
-                if (btn) { btn.disabled = false; btn.textContent = 'ARCHIVE'; }
+                showToast(data.error || 'Could not put this lead aside.', true);
+                if (btn) { btn.disabled = false; btn.textContent = 'PUT ASIDE'; }
                 return;
             }
             const l = listings.find(item => item.id === id);
             if (l) l.archived = true;
-            showToast('Listing archived.');
+            showToast('Lead put aside.');
             renderTable();
         } catch (e) {
-            showToast('Network error archiving listing.', true);
-            if (btn) { btn.disabled = false; btn.textContent = 'ARCHIVE'; }
+            showToast('Network error putting this lead aside.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'PUT ASIDE'; }
         }
     } else {
         if (btn) { btn.disabled = true; btn.textContent = 'RESTORING…'; }
@@ -2071,17 +2450,17 @@ async function archiveListing(id, evt) {
             });
             const data = await resp.json();
             if (!resp.ok) {
-                showToast(data.error || 'Could not unarchive listing.', true);
-                if (btn) { btn.disabled = false; btn.textContent = 'UNARCHIVE'; }
+                showToast(data.error || 'Could not restore this lead.', true);
+                if (btn) { btn.disabled = false; btn.textContent = 'RESTORE'; }
                 return;
             }
             const l = listings.find(item => item.id === id);
             if (l) l.archived = false;
-            showToast('Listing restored.');
+            showToast('Lead restored to the working list.');
             renderTable();
         } catch (e) {
-            showToast('Network error unarchiving listing.', true);
-            if (btn) { btn.disabled = false; btn.textContent = 'UNARCHIVE'; }
+            showToast('Network error restoring this lead.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'RESTORE'; }
         }
     }
 }
@@ -2170,30 +2549,112 @@ async function bulkDeleteSelected() {
 }
 
 
-async function markApproached(id, evt) {
+async function markApproached(id, evt, confirmReapproach) {
     if (evt) evt.stopPropagation();
     const btn = evt ? evt.currentTarget : null;
     try {
         const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/contact`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ state: 'CONTACTED' })
+            body: JSON.stringify({
+                state: 'CONTACTED',
+                confirm_reapproach: !!confirmReapproach
+            })
         });
         const data = await resp.json();
+        // RE-APPROACH GATE. The server refuses a second approach on a
+        // seller who has been contacted before until an operator
+        // confirms it, and hands back who contacted them and when.
+        //
+        // This is not a UX nicety. Un-approach lets a lead return to
+        // NEW, so nothing else stops the same farmer being messaged
+        // twice, and a second unsolicited contact carries TCPA/DNC
+        // exposure. The operator has to see the prior contact and
+        // decide, by name.
+        if (resp.status === 409 && data.requires_confirmation) {
+            const p = data.prior_contact || {};
+            const first = p.first || {};
+            const recent = p.most_recent || {};
+            const lines = [
+                `⚠️  THIS SELLER HAS ALREADY BEEN APPROACHED.`,
+                ``,
+                `Approached ${p.times_contacted || 1} time(s).`,
+                `First:       ${first.by || 'unknown'} on ${fmtWhen(first.at)}${first.via ? ' (via ' + first.via + ')' : ''}`,
+            ];
+            if (p.times_contacted > 1) {
+                lines.push(`Most recent: ${recent.by || 'unknown'} on ${fmtWhen(recent.at)}${recent.via ? ' (via ' + recent.via + ')' : ''}`);
+            }
+            lines.push(
+                ``,
+                `Contacting the same person again may breach TCPA/DNC rules.`,
+                `Only continue if this is genuinely a different conversation.`,
+                ``,
+                `Approach this seller again?`
+            );
+            if (!confirm(lines.join(String.fromCharCode(10)))) {
+                showToast('Not approached. The earlier contact stands.');
+                return;
+            }
+            return markApproached(id, null, true);
+        }
         if (!resp.ok) {
             showToast(data.error || 'Could not mark as approached.', true);
             return;
         }
         const l = listings.find(item => item.id === id);
-        if (l) l.contact_status = 'CONTACTED';
-        if (btn) {
-            btn.textContent = 'APPROACHED ✓';
-            btn.disabled = true;
-            btn.classList.add('approached-done');
+        // Marking approached now ALSO archives the lead server-side
+        // (store.record_contact_transition), so the local copy has to
+        // reflect both or the row stays in the working list until the
+        // next poll.
+        if (l) {
+            l.contact_status = 'CONTACTED';
+            l.archived = true;
+            l.active = false;
+            l.auto_archived_on_approach = true;
         }
-        showToast('Marked as approached.');
+        showToast('Marked as approached and put aside.');
+        renderTable();
     } catch (e) {
         showToast('Network error marking as approached.', true);
+    }
+}
+
+// ----- Un-approach -----
+// Reverses markApproached, including the archive it triggered. The
+// history is NOT erased: the server appends a CONTACTED->NEW entry
+// naming who reversed it. See contact_status.ALLOWED_TRANSITIONS.
+async function unapproachListing(id, evt) {
+    if (evt) evt.stopPropagation();
+    const btn = evt ? evt.currentTarget : null;
+    if (btn) { btn.disabled = true; btn.textContent = 'UNDOING…'; }
+    try {
+        const resp = await fetch(`/api/listings/${encodeURIComponent(id)}/unapproach`, {
+            method: 'POST'
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(data.error || 'Could not un-approach this lead.', true);
+            if (btn) { btn.disabled = false; btn.textContent = 'UN-APPROACH'; }
+            return;
+        }
+        const l = listings.find(item => item.id === id);
+        if (l) {
+            l.contact_status = 'NEW';
+            // Only an auto-archive is reversed; a manual archive stands.
+            if (l.auto_archived_on_approach) {
+                l.archived = false;
+                l.auto_archived_on_approach = false;
+            }
+        }
+        // Say plainly what un-approaching does NOT undo. The lead comes
+        // back; the fact that a human messaged this farmer does not go
+        // away, and the next approach will warn about it.
+        showToast('Un-approached — back in the working list. The seller '
+                  + 'still counts as contacted, and approaching again will warn you.');
+        renderTable();
+    } catch (e) {
+        showToast('Network error un-approaching this lead.', true);
+        if (btn) { btn.disabled = false; btn.textContent = 'UN-APPROACH'; }
     }
 }
 
@@ -2239,6 +2700,180 @@ async function sendToCrm(id, evt) {
 function currency(n) {
     if (n === undefined || n === null) return '—';
     return '$' + Math.round(n).toLocaleString();
+}
+
+// Listing text is scraped from Facebook and goes into title="..."
+// attributes below; quote it so a description containing a quote mark
+// cannot break out of the attribute.
+function escapeAttr(s) {
+    return String(s === undefined || s === null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function fmtWhen(iso) {
+    if (!iso) return 'an unrecorded date';
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+
+// Short labels for the reason a valuation is absent. The full sentence
+// is on hover; these have to fit a table cell. Keys match
+// ironvalue_client's status constants.
+const VALUATION_LABELS = {
+    not_configured:    'NOT CONFIGURED',
+    insufficient_data: 'NEED MAKE/MODEL/YEAR',
+    no_comparables:    'NO COMPARABLES',
+    lookup_failed:     'LOOKUP FAILED',
+    not_checked:       'NOT CHECKED',
+};
+
+// Same idea for photos.
+const IMAGE_LABELS = {
+    blocked_url:  'PHOTO BLOCKED',
+    source_gone:  'PHOTO EXPIRED',
+    fetch_failed: 'PHOTO FAILED',
+    not_an_image: 'BAD PHOTO',
+    no_source:    'NO PHOTO',
+    not_fetched:  'NOT COPIED YET',
+};
+
+// Thumbnail for a table row. Always renders something: either our own
+// copy of the photo, or a marker whose tooltip says why there isn't one.
+// Never an empty cell, and never a fbcdn URL — those expire in ~4 days
+// and every one in the delivered store was already dead.
+function rowThumb(l) {
+    const st = l.image_state || {};
+    if (st.state === 'cached' && (st.ids || []).length) {
+        return `<img class="row-thumb" loading="lazy"
+                     src="/media/listing/${encodeURIComponent(l.id)}/0"
+                     alt="Listing photo"
+                     onerror="onThumbError(this)" />`;
+    }
+    const label = IMAGE_LABELS[st.state] || 'NO PHOTO';
+    return `<div class="row-thumb-missing" title="${escapeAttr(st.message || label)}">
+                <i class="fas fa-image-slash"></i><span style="font-size:9px;">✕</span>
+            </div>`;
+}
+
+// A cached copy that fails to load anyway (deleted from storage, disk
+// fault) must still not leave a blank square.
+function onThumbError(img) {
+    const holder = document.createElement('div');
+    holder.className = 'row-thumb-missing';
+    holder.title = 'The stored copy of this photo could not be loaded.';
+    holder.textContent = '✕';
+    img.replaceWith(holder);
+}
+
+// Contact history, shown whenever this seller has ever been approached
+// — including after an un-approach, when the lead reads as NEW again.
+//
+// The drawer is where an operator decides whether to message someone,
+// so this is where the prior contact has to be visible. It names the
+// person and the date because "already contacted" is not actionable and
+// "contacted by Dana on 12 Aug" is.
+function priorContactPanel(l) {
+    const p = l.prior_contact;
+    if (!p) return '';
+    const first = p.first || {};
+    const recent = p.most_recent || {};
+    const multi = (p.times_contacted || 1) > 1;
+    const currentlyNew = (l.contact_status || 'NEW') === 'NEW';
+    return `
+    <div class="prior-contact-panel">
+        <b>⚠ THIS SELLER HAS ALREADY BEEN APPROACHED${multi ? ' — ' + p.times_contacted + ' TIMES' : ''}.</b><br>
+        First approached by <b>${escapeAttr(first.by || 'unknown')}</b> on ${fmtWhen(first.at)}${first.via ? ' (via ' + escapeAttr(first.via) + ')' : ''}.
+        ${multi ? `<br>Most recently by <b>${escapeAttr(recent.by || 'unknown')}</b> on ${fmtWhen(recent.at)}.` : ''}
+        ${currentlyNew ? `<br><br>This lead was un-approached, so it is back in the working list — but the seller was still contacted. Approaching again may breach TCPA/DNC rules. Only do so if this is genuinely a different conversation.` : ''}
+    </div>`;
+}
+
+// The valuation panel in the drawer. Where the table cell has room only
+// for a short label, this shows the full sentence — the operator opening
+// a lead is the person who can act on "IRONVALUE_API_KEY is unset".
+//
+// No branch here produces a number IronValue did not return. An earlier
+// version of this system generated market values from a hand-typed
+// brand table and quoted them to sellers under IronValue's trademark;
+// 19 leads were one step from going out with invented figures. If there
+// is no real estimate, this says so in words and shows nothing else.
+function drawerValuation(l) {
+    const st = l.valuation_state || {};
+    if (typeof st.estimate === 'number') {
+        const iv = l.ironvalue || {};
+        const range = (typeof iv.low === 'number' && typeof iv.high === 'number')
+            ? `<div style="font-size:11.5px;color:#8c8672;margin-top:4px;">Range ${currency(iv.low)}–${currency(iv.high)}</div>` : '';
+        const comps = iv.n_comparables
+            ? `<div style="font-size:11.5px;color:#8c8672;">Based on ${iv.n_comparables} comparable sale(s).</div>` : '';
+        const checked = l.ironvalue_checked_at
+            ? `<div style="font-size:10.5px;color:#8c8672;margin-top:4px;">Looked up ${new Date(l.ironvalue_checked_at).toLocaleString()}.</div>` : '';
+        return `<div style="font-family:'IBM Plex Mono',monospace;font-size:20px;color:#2f5d34;">${currency(st.estimate)}</div>
+                ${range}${comps}${checked}
+                <div style="font-size:10.5px;color:#8c8672;margin-top:6px;">IronValue's own estimate, as returned by their API.</div>`;
+    }
+    return `<div class="drawer-photo-missing">
+                <div class="missing-note ${st.state || 'not_checked'}">${VALUATION_LABELS[st.state] || 'NOT CHECKED'}</div>
+                <div>${escapeAttr(st.message || 'No valuation has been retrieved for this listing.')}</div>
+            </div>`;
+}
+
+// Every photo we hold for a listing, not just the first. Bright Data
+// returns up to 10 per listing (~5.5 on average) and only images[0] was
+// ever kept before; image_cache now copies up to 6.
+//
+// When there are none, the drawer states WHY in words rather than
+// showing nothing at all.
+function drawerGallery(l) {
+    const st = l.image_state || {};
+    const ids = st.ids || [];
+    if (st.state === 'cached' && ids.length) {
+        const main = `<img src="/media/listing/${encodeURIComponent(l.id)}/0"
+                           alt="Listing photo" class="drawer-thumb"
+                           onerror="onThumbError(this)"
+                           onclick="openImageLightbox('/media/listing/${encodeURIComponent(l.id)}/0')" />`;
+        if (ids.length === 1) return main;
+        const rest = ids.slice(1).map((_, i) => `
+            <img src="/media/listing/${encodeURIComponent(l.id)}/${i + 1}"
+                 alt="Listing photo ${i + 2}" class="gallery-thumb"
+                 onerror="onThumbError(this)"
+                 onclick="openImageLightbox('/media/listing/${encodeURIComponent(l.id)}/${i + 1}')" />`).join('');
+        return main + `<div class="gallery-strip">${rest}</div>`;
+    }
+    const label = IMAGE_LABELS[st.state] || 'NO PHOTO';
+    return `<div class="drawer-photo-missing">
+                <div class="missing-note ${st.state || 'no_source'}">${label}</div>
+                <div>${escapeAttr(st.message || 'No photo is available for this listing.')}</div>
+            </div>`;
+}
+
+// APPROACHED / UN-APPROACH. Un-approach is offered only from CONTACTED:
+// a lead that has RESPONDED or gone DEAD has demonstrably been
+// contacted, and contact_status refuses those transitions.
+function approachButton(l) {
+    const state = l.contact_status || 'NEW';
+    if (state === 'NEW') {
+        // A lead back at NEW after an un-approach still carries its
+        // contact history. Mark the button so the operator sees the
+        // risk BEFORE clicking, not only in the confirm dialog.
+        const prior = l.prior_contact;
+        if (prior) {
+            const by = (prior.first || {}).by || 'someone';
+            return `<button class="action-btn reapproach-warn"
+                            title="${escapeAttr('ALREADY APPROACHED ' + (prior.times_contacted || 1) + ' time(s) — first by ' + by + ' on ' + fmtWhen((prior.first || {}).at) + '. Re-approaching may breach TCPA/DNC rules.')}"
+                            onclick="markApproached('${l.id}', event)">⚠ APPROACH AGAIN</button>`;
+        }
+        return `<button class="action-btn"
+                        title="Records that you approached this seller, and puts the lead aside."
+                        onclick="markApproached('${l.id}', event)">APPROACHED</button>`;
+    }
+    if (state === 'CONTACTED') {
+        return `<button class="action-btn approached-done"
+                        title="Undo. Moves this lead back to not-approached and restores it from Put aside."
+                        onclick="unapproachListing('${l.id}', event)">UN-APPROACH</button>`;
+    }
+    return `<button class="action-btn approached-done" disabled
+                    title="This lead is ${escapeAttr(state)} — further along than approached, so it cannot be un-approached.">${escapeAttr(state)} ✓</button>`;
 }
 
 function scoreBand(score) {
@@ -2372,26 +3007,42 @@ function renderTable() {
         // "delta" against it; both have been removed along with the model
         // that produced them.
         const premium = premiumOf(price);
-        // IronValue's real API response, or None — see
-        // store.update_ironvalue. Display only, never fed into scoring.
+        // IronValue's real API response, or an explicit reason there
+        // isn't one. `valuation_state` is computed server-side (see
+        // dashboard._annotate_states) because only the server knows
+        // whether IronValue is configured at all.
+        //
+        // A missing valuation NEVER renders as a blank or an em-dash.
+        // The whole defect being fixed here was that four completely
+        // different situations — no API key, not enough facts to ask,
+        // IronValue has no comps, the call failed — all looked
+        // identical to the operator, so nobody could tell a
+        // misconfiguration from a machine IronValue has never seen.
         const iv = l.ironvalue;
-        let ironvalueDisplay = '—';
-        let ironvalueTooltip = 'Not checked yet, or no comparable data found.';
-        if (iv && typeof iv.estimate === 'number') {
-            ironvalueDisplay = currency(iv.estimate);
-            const rangeStr = (typeof iv.low === 'number' && typeof iv.high === 'number')
+        const ivState = l.valuation_state || {};
+        let ironvalueCell;
+        if (typeof ivState.estimate === 'number') {
+            const rangeStr = (iv && typeof iv.low === 'number' && typeof iv.high === 'number')
                 ? ` (range ${currency(iv.low)}–${currency(iv.high)})` : '';
-            const compsStr = iv.n_comparables ? `, ${iv.n_comparables} comparables` : '';
-            ironvalueTooltip = `IronValue estimate${rangeStr}${compsStr}`;
+            const compsStr = (iv && iv.n_comparables) ? `, ${iv.n_comparables} comparables` : '';
+            ironvalueCell = `<div class="ironvalue-col" title="IronValue estimate${rangeStr}${compsStr}">${currency(ivState.estimate)}</div>`;
+        } else {
+            ironvalueCell = `<div class="ironvalue-col"><span class="missing-note ${ivState.state || 'not_checked'}" title="${escapeAttr(ivState.message || '')}">${VALUATION_LABELS[ivState.state] || 'NOT CHECKED'}</span></div>`;
         }
         const category = l.equipment_category || '—';
+        // `active` in the data model means "we still believe this
+        // machine is for sale". The labels say that in words; ACTIVE /
+        // INACTIVE meant nothing to a non-technical reader.
         const activeStatus = l.active !== false ? 'active' : 'inactive';
-        const statusLabel = l.active !== false ? 'ACTIVE' : 'INACTIVE';
+        const statusLabel = l.active !== false ? 'STILL FOR SALE' : 'SOLD OR REMOVED';
+        const statusTip = l.active !== false
+            ? "The seller's listing is still up, so the machine is believed to be available."
+            : 'The seller marked it sold, or the listing has not been seen for 60 days.';
         const firstSeen = l.first_seen;
         const posted = daysAgo(firstSeen);
         // build detail line from description or just title
         const detail = l.description ? l.description.substring(0, 60) : (l.title || '');
-        const phone = extractPhone(l.description);
+        const phone = extractPhoneFrom(l);
         const isApproached = l.contact_status && l.contact_status !== 'NEW';
         const isCrmPushed = !!l.crm_pushed_at;
         const isCrmSuppressed = !!l.crm_push_suppressed;
@@ -2403,6 +3054,7 @@ function renderTable() {
                        onchange="onBulkSelectChange()" />
                 <span title="${l.id || ''}">${l.id ? '#' + String(l.id).slice(-6) : '—'}</span>
             </div>
+            <div class="photo-col">${rowThumb(l)}</div>
             <div>
                 <div class="equip-title">${l.title || 'Untitled'}</div>
                 <div class="equip-detail">${detail}</div>
@@ -2412,17 +3064,14 @@ function renderTable() {
                 </div>
             </div>
             <div class="price-col">${currency(price)}</div>
-            <div class="value-col">${premium === null ? '—' : currency(premium)}</div>
-            <div class="ironvalue-col" title="${ironvalueTooltip}">${ironvalueDisplay}</div>
-            <div class="delta-col">${category}</div>
+            <div class="premium-col">${premium === null ? '—' : currency(premium)}</div>
+            ${ironvalueCell}
+            <div class="category-col">${category}</div>
             <div class="contact-col ${phone ? '' : 'empty'}">${phone || '—'}</div>
             <div>${renderGauge(l.score || 0)}</div>
-            <div><span class="status-badge ${activeStatus}">${statusLabel}</span></div>
+            <div><span class="status-badge ${activeStatus}" title="${escapeAttr(statusTip)}">${statusLabel}</span></div>
             <div class="action-col" onclick="event.stopPropagation()">
-                <button class="action-btn ${isApproached ? 'approached-done' : ''}"
-                        onclick="markApproached('${l.id}', event)" ${isApproached ? 'disabled' : ''}>
-                    ${isApproached ? 'APPROACHED ✓' : 'APPROACHED'}
-                </button>
+                ${approachButton(l)}
                 <button class="action-btn ${isCrmPushed ? 'crm-done' : (isCrmSuppressed ? 'crm-suppressed' : '')}"
                         onclick="sendToCrm('${l.id}', event)" ${isCrmPushed ? 'disabled' : ''}>
                     ${isCrmPushed ? 'IN CRM ✓' : (isCrmSuppressed ? 'SUPPRESSED' : 'SEND TO CRM')}
@@ -2430,7 +3079,7 @@ function renderTable() {
                 <button class="action-btn ${l.archived ? 'archived-done' : ''}"
                         data-archived="${l.archived ? 'true' : 'false'}"
                         onclick="archiveListing('${l.id}', event)">
-                    ${l.archived ? 'UNARCHIVE' : 'ARCHIVE'}
+                    ${l.archived ? 'RESTORE' : 'PUT ASIDE'}
                 </button>
                 <button class="action-btn action-btn-danger"
                         onclick="deleteListing('${l.id}', event)">
@@ -2474,7 +3123,7 @@ function openDrawer(id) {
         <div style="margin-top:6px;">
             <div class="brand-label" style="color:${brandColor};">${brand.toUpperCase()}</div>
             <div class="title-large">${l.title || 'Untitled'}</div>
-            ${l.image_url ? `<img src="${l.image_url}" alt="Listing photo" class="drawer-thumb" onclick="openImageLightbox('${l.image_url.replace(/'/g, "\\'")}')" />` : ''}
+            ${drawerGallery(l)}
             <div class="sub-detail">${l.description || ''} · ${l.location || '—'}</div>
             ${l.url ? `<a href="${l.url}" target="_blank" rel="noopener noreferrer" class="listing-link"><i class="fas fa-external-link-alt"></i> Open Marketplace listing</a>` : ''}
         </div>
@@ -2493,6 +3142,24 @@ function openDrawer(id) {
                     Estimate from the seller's asking price at ${(PREMIUM_TERMS.rate*100).toFixed(1)}%${PREMIUM_TERMS.cap ? ', capped at ' + currency(PREMIUM_TERMS.cap) : ''} — not a sale forecast.
                 </div>
             </div>
+        </div>
+
+        ${priorContactPanel(l)}
+
+        <div style="margin-bottom:18px;">
+            <div class="section-title">AVAILABILITY</div>
+            <div style="font-size:12px;color:#5a5647;line-height:1.6;">
+                <span class="status-badge ${l.active !== false ? 'active' : 'inactive'}">${l.active !== false ? 'STILL FOR SALE' : 'SOLD OR REMOVED'}</span>
+                <span style="margin-left:8px;">${l.active !== false
+                    ? "The seller's listing is still up, so the machine is believed to be available."
+                    : 'The seller marked it sold, or the listing has not been seen for 60 days.'}</span>
+                ${l.archived ? `<div style="margin-top:6px;">This lead is <b>put aside</b>${l.auto_archived_on_approach ? ' automatically, because it was marked approached' : ''}. It is hidden from the working list and can be restored at any time.</div>` : ''}
+            </div>
+        </div>
+
+        <div style="margin-bottom:18px;">
+            <div class="section-title">IRONVALUE</div>
+            ${drawerValuation(l)}
         </div>
 
         <div style="margin-bottom:18px;">

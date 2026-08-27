@@ -300,10 +300,23 @@ def test_criterion_3_the_actor_comes_from_the_session_not_the_request_body():
 # 4. "A contacted listing never resurfaces for anyone, by any path"
 # =====================================================================
 
-def test_criterion_4_no_state_returns_to_new():
+def test_criterion_4_only_contacted_returns_to_new():
+    """AMENDED. Criterion (c) originally required that NO state could
+    return to NEW, so a contacted lead could never resurface.
+
+    The client subsequently asked for an explicit un-approach action,
+    which requires exactly one such transition. It is scoped to
+    CONTACTED only, and the suppression property still holds for every
+    other state — a lead that RESPONDED or was marked DEAD can still
+    never come back. See contact_status.ALLOWED_TRANSITIONS for the
+    record of what this trades away.
+    """
+    assert NEW in contact_status.ALLOWED_TRANSITIONS[CONTACTED]
     for state in contact_status.STATES:
+        if state == CONTACTED:
+            continue
         assert NEW not in contact_status.ALLOWED_TRANSITIONS[state], (
-            f"{state} can return to NEW — a contacted lead could resurface")
+            f"{state} can return to NEW — only CONTACTED may be undone")
 
 
 def test_criterion_4_the_working_list_excludes_it(world):

@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from paths import DATA_DIR as DEFAULT_DATA_DIR
 from filelock_compat import FileLock
+import image_cache
 
 
 class Store:
@@ -79,6 +80,15 @@ class Store:
             "description": raw_listing.get("description") or "",
             "url": raw_listing.get("url", ""),
             "image_url": raw_listing.get("image_url", ""),
+            # Every photo URL Bright Data returned, not just the first.
+            # These are signed and expire in ~4 days; they exist so
+            # image_cache can copy the bytes, and nothing renders from
+            # them directly. See image_cache.py.
+            "image_urls": raw_listing.get("image_urls") or [],
+            # Ids of the copies in OUR storage, and why there are none if
+            # there are none. Populated by update_images at scan time.
+            "cached_images": [],
+            "image_status": image_cache.NOT_FETCHED,
             "posted_time": raw_listing.get("posted_time", datetime.now().isoformat()),
             "category": raw_listing.get("category"),
             "equipment_category": raw_listing.get("equipment_category"),
@@ -159,15 +169,14 @@ class Store:
                     # A sold listing normally keeps the same price, so it
                     # arrives down THIS branch — refreshing is_sold here is
                     # what makes sale detection work at all.
-                    refreshed = self._provider_fields(normalized)
-                    # Never let a field the provider omitted this time
-                    # blank out one we already have. None means "not
-                    # reported", which is not "no longer true".
-                    for key in ("is_sold", "condition", "brand", "currency",
-                                "source_timestamp"):
-                        if refreshed.get(key) is None:
-                            refreshed.pop(key, None)
-                    existing.update(refreshed)
+                    # The "never blank a field the provider omitted"
+                    # rule used to live here as a hand-maintained tuple
+                    # of five names, protecting this branch only — the
+                    # price-change branch above had no guard, so a price
+                    # drop still wiped equipment_category. It now lives
+                    # in _provider_fields and covers every provider
+                    # field on both branches.
+                    existing.update(self._provider_fields(normalized))
                     existing["absent_count"] = 0
                     self._write_listings(listings)
                     return False
@@ -196,13 +205,49 @@ class Store:
         "title", "price", "location", "description", "url", "image_url",
         "posted_time", "category", "is_sold", "condition", "brand",
         "currency", "source_timestamp", "last_seen", "seller_name",
-        "equipment_category",
+        "equipment_category", "image_urls",
     )
+    # `cached_images` and `image_status` are deliberately NOT provider
+    # fields. A re-scrape brings fresh signed source URLs, but the copies
+    # we already hold stay valid — listing them above would blank our own
+    # photo cache on every scan.
 
     @classmethod
     def _provider_fields(cls, normalized: Dict) -> Dict:
+        """The provider-owned fields present in this record.
+
+        A field whose value is None is DROPPED, not returned. None here
+        means "the provider did not report it this time", which is never
+        the same as "it is no longer true" — Bright Data has no way to
+        say "clear this field", so treating an omission as a clear can
+        only ever destroy data.
+
+        THE BUG THIS FIXES. `normalized` is built with a fixed set of
+        keys, so an absent field arrives as an explicit None rather than
+        being missing — which meant `k in normalized` was always true
+        and every re-save wrote None over whatever we held.
+
+        `equipment_category` is the case that bit: it is DERIVED by
+        equipment_category.tag_listing, not supplied by Bright Data. On
+        the scan path tag_listing mutates the raw record before
+        save_listing, so a real category arrives and refreshes
+        correctly. On every OTHER path — a re-save from a bulk import, a
+        test, any caller with a plain provider record — it arrived as
+        None and wiped the client's own tagging. A price change is the
+        commonest listing update, so this was destroying tags in normal
+        operation. Same mechanism for `category`, `condition`, `brand`,
+        `seller_name`.
+
+        The same-price branch used to carry a hand-maintained tuple of
+        five field names doing this for that branch only. The
+        price-change branch had no such guard at all. One rule here
+        covers every provider field on every path, and there is no list
+        left to forget to update.
+
+        Pinned by tests/test_provider_merge.py.
+        """
         return {k: normalized[k] for k in cls.PROVIDER_FIELDS
-                if k in normalized}
+                if k in normalized and normalized[k] is not None}
 
     def _find_index(self, listings: List[Dict], listing_id: str) -> Optional[int]:
         for idx, listing in enumerate(listings):
@@ -229,28 +274,56 @@ class Store:
                 listings[idx]["active"] = False
                 self._write_listings(listings)
 
-    def archive_listing(self, listing_id: str, user, reason: str) -> bool:
+    def archive_listing(self, listing_id: str, user, reason: str = None,
+                        auto: bool = False) -> bool:
         """Soft-archive: excluded from dashboard/CRM, never hard-deleted.
 
         Matches the existing pattern in archive_legacy.py (active=False,
-        alert_suppressed, crm_push_suppressed) plus who/when/why, added
+        alert_suppressed, crm_push_suppressed) plus who/when, added
         2026-08-08 for a manual per-listing archive feature. Reversible
         via unarchive_listing — nothing here is destructive.
+
+        `reason` is OPTIONAL as of this change, at the client's request.
+        Who archived it and when are still recorded on every archive;
+        only the free-text why is now optional. The 10-character minimum
+        that used to be enforced at the API layer is gone.
+
+        `auto=True` marks an archive the SYSTEM performed (currently:
+        marking a lead approached). Only auto-archives are reversed by
+        un-approaching — a manual archive is an operator's decision and
+        un-approaching must not silently undo it. See
+        _apply_archive_stamps for why the write is factored out.
         """
         with self._lock():
             listings = self._read_listings()
             idx = self._find_index(listings, listing_id)
             if idx is None:
                 return False
-            listings[idx]["active"] = False
-            listings[idx]["archived"] = True
-            listings[idx]["alert_suppressed"] = True
-            listings[idx]["crm_push_suppressed"] = True
-            listings[idx]["archived_by"] = getattr(user, "username", str(user))
-            listings[idx]["archived_at"] = datetime.now().isoformat()
-            listings[idx]["archive_reason"] = reason
+            self._apply_archive_stamps(listings[idx], user, reason, auto)
             self._write_listings(listings)
             return True
+
+    @staticmethod
+    def _apply_archive_stamps(listing: Dict, user, reason: str = None,
+                              auto: bool = False) -> None:
+        """The archive write itself, without the lock.
+
+        Factored out so record_contact_transition can auto-archive inside
+        its OWN lock rather than calling archive_listing and taking the
+        lock twice — the second acquisition would deadlock, and dropping
+        the lock between the transition and the archive would leave a
+        window where a lead is approached but not yet archived.
+        """
+        listing["active"] = False
+        listing["archived"] = True
+        listing["alert_suppressed"] = True
+        listing["crm_push_suppressed"] = True
+        listing["archived_by"] = getattr(user, "username", str(user))
+        listing["archived_at"] = datetime.now().isoformat()
+        listing["archive_reason"] = reason
+        # Distinguishes "the system archived this because someone marked
+        # it approached" from "a person chose to archive this".
+        listing["auto_archived_on_approach"] = bool(auto)
 
     def unarchive_listing(self, listing_id: str, user) -> bool:
         """Reverse archive_listing. Does not restore `active` on its own —
@@ -262,13 +335,19 @@ class Store:
             idx = self._find_index(listings, listing_id)
             if idx is None:
                 return False
-            listings[idx]["archived"] = False
-            listings[idx]["alert_suppressed"] = False
-            listings[idx]["crm_push_suppressed"] = False
-            listings[idx]["unarchived_by"] = getattr(user, "username", str(user))
-            listings[idx]["unarchived_at"] = datetime.now().isoformat()
+            self._clear_archive_stamps(listings[idx], user)
             self._write_listings(listings)
             return True
+
+    @staticmethod
+    def _clear_archive_stamps(listing: Dict, user) -> None:
+        """Reverse of _apply_archive_stamps. Same lock reasoning."""
+        listing["archived"] = False
+        listing["alert_suppressed"] = False
+        listing["crm_push_suppressed"] = False
+        listing["auto_archived_on_approach"] = False
+        listing["unarchived_by"] = getattr(user, "username", str(user))
+        listing["unarchived_at"] = datetime.now().isoformat()
 
     def delete_listing(self, listing_id: str, user, reason: str) -> bool:
         """Permanently remove one listing. NOT reversible.
@@ -470,7 +549,8 @@ class Store:
             listings[idx]["equipment_category"] = category
             self._write_listings(listings)
 
-    def update_ironvalue(self, listing_id: str, result: Optional[Dict]) -> None:
+    def update_ironvalue(self, listing_id: str, result: Optional[Dict],
+                         status: Optional[str] = None) -> None:
         """Store IronValue's real API response, or the fact that it had
         no match / wasn't available. Added 2026-08-08.
 
@@ -493,6 +573,31 @@ class Store:
                 return
             listings[idx]["ironvalue"] = result
             listings[idx]["ironvalue_checked_at"] = datetime.now().isoformat()
+            if status is not None:
+                # WHY the valuation is what it is. Without this, a None
+                # response conflates four different situations —
+                # IronValue is not configured, we lacked the facts to
+                # ask, IronValue had no comparable data, and the call
+                # failed — and the UI can only render a blank. See
+                # ironvalue_client.get_valuation_outcome.
+                listings[idx]["ironvalue_status"] = status
+            self._write_listings(listings)
+
+    def update_images(self, listing_id: str, cached_images, image_status: str) -> None:
+        """Record which photo copies we hold, and why we hold none.
+
+        `image_status` is never omitted: a listing with no visible photo
+        must carry the reason, so the UI can say which of "no photos on
+        the listing", "expired before we copied it", and "download
+        failed" applies instead of rendering an empty box.
+        """
+        with self._lock():
+            listings = self._read_listings()
+            idx = self._find_index(listings, listing_id)
+            if idx is None:
+                return
+            listings[idx]["cached_images"] = list(cached_images or [])
+            listings[idx]["image_status"] = image_status
             self._write_listings(listings)
 
     # ------------------------------------------------------------------
@@ -503,8 +608,27 @@ class Store:
     # ------------------------------------------------------------------
 
     def record_contact_transition(self, listing_id: str, to_state: str, user,
-                                  source: str, note: str = None) -> Dict:
+                                  source: str, note: str = None,
+                                  allow_reapproach: bool = False) -> Dict:
         """Move a lead to `to_state`, attributed to `user`.
+
+        RE-APPROACH GATE
+        ----------------
+        Moving to CONTACTED a seller who has been CONTACTED before is
+        REFUSED unless the caller passes allow_reapproach=True.
+
+        This lives in the store, not only in the HTTP endpoint, on
+        purpose. Un-approach (CONTACTED -> NEW) deleted the structural
+        guarantee that a contacted seller could never be re-alerted, and
+        replacing it with a check in one route would leave the guarantee
+        procedural — the next caller (the Telegram button, a bulk
+        action, a script) would silently not have it. Putting it on the
+        single function that writes the transition means every path gets
+        it by default and a caller has to opt out explicitly, by name.
+
+        This system messages farmers. A second unsolicited contact is
+        TCPA/DNC exposure and a real harm to a real person, so the
+        default is refusal.
 
         The whole read-validate-write cycle happens INSIDE the lock. Two
         people pressing "mark contacted" on the same lead at the same
@@ -516,6 +640,23 @@ class Store:
         Returns the history entry that was appended. Raises
         contact_status.InvalidTransition if the move is not allowed,
         naming who got there first.
+
+        ARCHIVE COUPLING (added at the client's request)
+        -----------------------------------------------
+        Moving a lead to CONTACTED auto-archives it: once you have
+        approached a seller the lead is done with the working list, and
+        making the operator archive it as a second manual step just
+        leaves worked leads sitting in the queue.
+
+        Moving back to NEW (un-approach) reverses that archive, but ONLY
+        if this code set it. A lead someone archived by hand before
+        being approached stays archived — un-approaching is not a
+        general-purpose unarchive, and silently restoring a listing an
+        operator deliberately removed would be a different action than
+        the one they asked for.
+
+        Both happen inside the SAME lock as the transition, so a lead is
+        never observable in the half-state of approached-but-not-archived.
         """
         import contact_status
 
@@ -526,10 +667,35 @@ class Store:
                 raise contact_status.InvalidTransition(
                     f"No listing {listing_id!r} in the store.")
             listing = listings[idx]
+
+            # Only a RE-approach is gated: a lead that came back to NEW
+            # after an un-approach, being contacted a second time.
+            #
+            # A lead that is still CONTACTED falls through to
+            # apply_transition, which refuses it with the "who got there
+            # first" message — that is two people racing the same row,
+            # a collision rather than a compliance decision, and the
+            # operator needs the colleague's name, not a TCPA warning.
+            if (to_state == contact_status.CONTACTED
+                    and not allow_reapproach
+                    and contact_status.current_state(listing) != contact_status.CONTACTED
+                    and contact_status.was_previously_contacted(listing)):
+                warning = contact_status.prior_contact_warning(listing)
+                raise contact_status.InvalidTransition(warning["message"])
+
             result = contact_status.apply_transition(
                 listing, to_state, user, source, note)
             listing["contact_status"] = result["contact_status"]
             listing["contact_history"] = result["contact_history"]
+
+            if to_state == contact_status.CONTACTED:
+                self._apply_archive_stamps(
+                    listing, user,
+                    reason="Auto-archived: marked approached.", auto=True)
+            elif (to_state == contact_status.NEW
+                    and listing.get("auto_archived_on_approach")):
+                self._clear_archive_stamps(listing, user)
+
             self._write_listings(listings)
             return result["entry"]
 

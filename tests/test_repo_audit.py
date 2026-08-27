@@ -74,13 +74,31 @@ def test_it_reports_a_module_that_is_not_tracked(tmp_path, monkeypatch):
 
 
 def test_it_reports_a_tracked_file_that_no_longer_exists(monkeypatch):
+    """The RESURRECTED check: in the git index, absent from disk, so a
+    fresh clone would bring it back.
+
+    The fixture filename must be one that genuinely does not exist —
+    `audit()` calls the real os.path.exists against the repo, which is
+    the whole point of the check and is not monkeypatched here.
+
+    This test used to name `ironvalue_client.py`, chosen because that
+    was THE example of the failure mode: the deleted fabricated-valuation
+    model, still in the index. A real IronValue client was added under
+    the same filename on 2026-08-08, so the file now exists, the audit
+    correctly reported nothing, and the test failed on a true result.
+    A deliberately non-existent name keeps it pinned to the behaviour
+    rather than to one historical file.
+    """
+    missing = "a_file_that_does_not_exist_on_disk.py"
+    assert not os.path.exists(os.path.join(REPO, missing)), (
+        "this fixture only works while the filename is absent")
+
     monkeypatch.setattr(repo_audit, "_git",
-                        lambda *a: (["ironvalue_client.py"]
-                                    if a[0] == "ls-files" else []))
+                        lambda *a: ([missing] if a[0] == "ls-files" else []))
     monkeypatch.setattr(repo_audit, "working_tree_files", lambda: [])
     resurrected = [f for f in repo_audit.audit() if f.kind == "RESURRECTED"]
     assert len(resurrected) == 1
-    assert "ironvalue_client.py" in resurrected[0].path
+    assert missing in resurrected[0].path
     assert "git rm --cached" in resurrected[0].detail
 
 
