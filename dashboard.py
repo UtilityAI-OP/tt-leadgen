@@ -2342,9 +2342,12 @@ function brandOf(l) {
 // A rep dialling a number we invented is worse than a rep seeing no
 // number at all, so every rule below fails closed.
 //
-//   * Separators are space, dot and hyphen ONLY — the class excludes
-//     newlines, so a match can never span two lines and join a
-//     postcode to the number beneath it.
+//   * Separators are space, dot, hyphen and asterisk ONLY — the class
+//     excludes newlines, so a match can never span two lines and join
+//     a postcode to the number beneath it. Asterisk is in the list
+//     because sellers routinely obfuscate a number as 260*432*9438 to
+//     get it past Facebook's filter; it is still held to every rule
+//     below, so it cannot loosen what counts as a valid number.
 //   * Exactly 10 digits, or 11 with a leading country code 1. Not
 //     "7 or more".
 //   * Must not sit inside a longer digit run: a digit either side
@@ -2352,7 +2355,7 @@ function brandOf(l) {
 //   * Must be structurally valid NANP — area code and exchange both
 //     start 2-9, neither is an N11 service code (911, 411, 211...),
 //     and the 555-01xx fictional range is rejected.
-const PHONE_CANDIDATE = /(?:\\+?1[ .\\-]?)?(?:\\(\\d{3}\\)|\\d{3})[ .\\-]?\\d{3}[ .\\-]?\\d{4}/g;
+const PHONE_CANDIDATE = /(?:\\+?1[ .\\-*]?)?(?:\\(\\d{3}\\)|\\d{3})[ .\\-*]?\\d{3}[ .\\-*]?\\d{4}/g;
 
 function isValidNanp(digits) {
     if (digits.length === 11 && digits[0] === '1') digits = digits.slice(1);
@@ -2365,6 +2368,15 @@ function isValidNanp(digits) {
     if (nxx.slice(1) === '11') return null;
     if (nxx === '555' && line.slice(0, 2) === '01') return null;  // fictional
     return digits;
+}
+
+// Sellers put the number wherever they like — "John Deere 1025R. TLB.
+// 817-237-6641" carries it in the TITLE and nowhere else. Both fields
+// are searched, title first, because a number in the title was typed
+// there deliberately as the contact route. Same validation either way.
+function extractPhoneFrom(listing) {
+    if (!listing) return null;
+    return extractPhone(listing.title) || extractPhone(listing.description);
 }
 
 function extractPhone(text) {
@@ -3030,7 +3042,7 @@ function renderTable() {
         const posted = daysAgo(firstSeen);
         // build detail line from description or just title
         const detail = l.description ? l.description.substring(0, 60) : (l.title || '');
-        const phone = extractPhone(l.description);
+        const phone = extractPhoneFrom(l);
         const isApproached = l.contact_status && l.contact_status !== 'NEW';
         const isCrmPushed = !!l.crm_pushed_at;
         const isCrmSuppressed = !!l.crm_push_suppressed;

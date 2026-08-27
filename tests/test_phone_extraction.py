@@ -57,6 +57,18 @@ def extract(js_path, text):
     return json.loads(out.stdout.strip())
 
 
+def extract_from(js_path, listing):
+    """extractPhoneFrom — the whole-listing entry point the table uses."""
+    out = subprocess.run(
+        ["node", "-e",
+         "eval(require('fs').readFileSync(process.argv[1],'utf8'));"
+         "const l=JSON.parse(process.argv[2]);"
+         "console.log(JSON.stringify(extractPhoneFrom(l)))",
+         js_path, json.dumps(listing)],
+        capture_output=True, text=True, check=True)
+    return json.loads(out.stdout.strip())
+
+
 def test_the_shipped_javascript_parses(js_path):
     """A stray escape in the surrounding Python string would break the
     whole dashboard script, not just this function."""
@@ -134,3 +146,72 @@ def test_a_match_may_not_span_a_newline(js_path):
     lines. This is what stopped the ZIP-welding."""
     assert extract(js_path, "817\n919\n6129") is None
     assert extract(js_path, "817-919\n6129") is None
+
+
+# --- asterisk separators ----------------------------------------------
+#
+# Sellers obfuscate numbers to get them past Facebook's filter. An
+# asterisk-separated number is still held to every other rule, so
+# allowing it cannot loosen what counts as valid.
+
+def test_asterisk_separated_numbers_are_extracted(js_path):
+    """From the corpus: "Fort Wayne, IN 46804\n260*432*9438"."""
+    assert extract(js_path, "Fort Wayne, IN 46804\n260*432*9438") == "(260) 432-9438"
+
+
+@pytest.mark.parametrize("good,expected", [
+    ("call 817*919*6129", "(817) 919-6129"),
+    ("call 817*919-6129", "(817) 919-6129"),
+    ("call 1*817*919*6129", "(817) 919-6129"),
+])
+def test_asterisk_mixes_with_the_other_separators(js_path, good, expected):
+    assert extract(js_path, good) == expected
+
+
+@pytest.mark.parametrize("bad", [
+    "call 123*456*7890",       # still must be a valid area code
+    "call 817*911*1234",       # still no N11 exchange
+    "serial 80114108*22",      # still not part of a longer run
+    "817*919\n6129",           # still may not span a newline
+])
+def test_asterisk_does_not_relax_any_other_rule(js_path, bad):
+    assert extract(js_path, bad) is None
+
+
+# --- title as well as description -------------------------------------
+#
+# "John Deere 1025R. TLB. 817-237-6641" carries the number in the title.
+
+def test_a_number_in_the_title_is_found(js_path):
+    assert extract_from(js_path, {
+        "title": "John Deere 1025R. TLB. 817-237-6641",
+        "description": "Runs great.",
+    }) == "(817) 237-6641"
+
+
+def test_the_description_is_still_read_when_the_title_has_none(js_path):
+    assert extract_from(js_path, {
+        "title": "1963 John Deere 1010 Special",
+        "description": "Phone Ken at (469) 408-7850.",
+    }) == "(469) 408-7850"
+
+
+def test_the_title_wins_when_both_carry_a_number(js_path):
+    """A number in the title was typed there as the contact route."""
+    assert extract_from(js_path, {
+        "title": "Tractor 817-237-6641",
+        "description": "Yard line 940-336-4100",
+    }) == "(817) 237-6641"
+
+
+def test_a_model_number_in_a_title_is_not_a_phone(js_path):
+    """Titles are dense with model numbers; none may become a phone."""
+    for title in ["2019 John Deere 5075E", "Case IH 7120 Magnum",
+                  "Kubota M7060 4WD 2012", "Ford 340A loader",
+                  "2013 New Holland TD5050 Tractor  1198 Hours"]:
+        assert extract_from(js_path, {"title": title, "description": ""}) is None
+
+
+def test_a_listing_with_neither_field_is_safe(js_path):
+    assert extract_from(js_path, {}) is None
+    assert extract_from(js_path, {"title": None, "description": None}) is None
