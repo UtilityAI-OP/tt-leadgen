@@ -671,8 +671,20 @@ def api_listing_image(listing_id: str, index: int, user=Depends(require_user)):
 
     # Our own copies are immutable and content-addressed, so they can be
     # cached hard by the browser.
+    #
+    # nosniff + an inline Content-Disposition are belt and braces on top
+    # of image_cache.ALLOWED_CONTENT_TYPES, which already refuses to
+    # store anything but jpg/png/webp/gif (notably NOT svg, which is
+    # script-bearing). Together they mean a stored file cannot be
+    # content-sniffed into executing as HTML in our own origin, and the
+    # filename a browser would save is our 40-hex cache id rather than
+    # anything the source host chose.
     return FileResponse(path, headers={
-        "Cache-Control": "public, max-age=604800, immutable"})
+        "Cache-Control": "public, max-age=604800, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition":
+            'inline; filename="%s"' % os.path.basename(path),
+    })
 
 
 @app.post("/api/listings/{listing_id}/push_crm")
@@ -822,46 +834,63 @@ def api_bulk_delete_listings(body: BulkIdsBody, user=Depends(require_manager)):
     return JSONResponse(content={"ok": True, "deleted": deleted, "missing": missing})
 
 
-def _is_seller_excluded(listing: Dict, excluded_sellers_lower: list) -> bool:
-    """Check if a listing's seller is in the excluded list.
-    
-    Checks seller_name field (case-insensitive) and also searches the
-    description for seller name patterns.
+def normalise_seller(name) -> str:
+    """Canonical form of a seller name for comparison.
+
+    Case-folded, with runs of whitespace collapsed, so "Bob's  Equipment"
+    and "bob's equipment" are the same seller and a stray double space
+    typed into the admin field does not silently stop matching.
     """
-    seller_name = listing.get("seller_name", "")
-    if seller_name:
-        seller_lower = seller_name.lower()
-        for excluded in excluded_sellers_lower:
-            if excluded in seller_lower or seller_lower in excluded:
-                return True
-    
-    # Also check description for common seller name patterns
-    description = listing.get("description", "")
-    if description:
-        description_lower = description.lower()
-        for excluded in excluded_sellers_lower:
-            # Match patterns like "John Smith" or variations
-            if excluded in description_lower:
-                return True
-    
-    return False
+    if not name:
+        return ""
+    return " ".join(str(name).split()).casefold()
+
+
+def _is_seller_excluded(listing: Dict, excluded_sellers_normalised) -> bool:
+    """Is this listing's seller on the excluded list?
+
+    IDENTITY ONLY. This deliberately does NOT search the description.
+    The previous version did, with a bidirectional substring test:
+
+        if excluded in seller_lower or seller_lower in excluded
+
+    which meant excluding a seller called "Kyle" dropped every listing
+    whose description merely mentioned "kyle", and the reversed arm made
+    a short entry match almost everything. Exclusion is a statement about
+    WHO posted a listing, so it is decided on the seller field alone and
+    compared whole, never as a substring.
+
+    `seller_name` is unpopulated on the delivered snapshot, so this
+    correctly excludes nothing there rather than guessing from prose.
+    """
+    seller = normalise_seller(listing.get("seller_name"))
+    if not seller:
+        return False
+    return seller in excluded_sellers_normalised
+
+
+def _apply_seller_exclusion(listings):
+    """Drop listings posted by an excluded seller.
+
+    Applied at every point lead rows leave the server, so the filter can
+    never again be live on one endpoint and absent from the one the UI
+    actually loads.
+    """
+    excluded = admin_config.excluded_seller_names()
+    if not excluded:
+        return listings
+    normalised = {normalise_seller(n) for n in excluded}
+    normalised.discard("")
+    if not normalised:
+        return listings
+    return [l for l in listings if not _is_seller_excluded(l, normalised)]
 
 
 @app.get("/api/listings/workable")
 def api_workable(user=Depends(require_user)):
     """Active listings nobody has acted on. The team's working list.
     Excludes any listings from sellers on the excluded list."""
-    listings = _store.get_workable_listings()
-    
-    # Filter out excluded sellers
-    excluded_sellers = admin_config.excluded_seller_names()
-    if excluded_sellers:
-        excluded_lower = [name.lower() for name in excluded_sellers]
-        listings = [
-            listing for listing in listings
-            if not _is_seller_excluded(listing, excluded_lower)
-        ]
-    
+    listings = _apply_seller_exclusion(_store.get_workable_listings())
     return JSONResponse(content={"count": len(listings), "listings": listings})
 
 # Embedded sample data (fallback)
@@ -955,6 +984,14 @@ def get_listings():
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, list):
+                    # Seller exclusion belongs HERE, not only on
+                    # /api/listings/workable. loadData() in the page below
+                    # fetches these /data routes, and nothing in the UI
+                    # calls workable at all — so the filter used to live
+                    # solely on the endpoint nobody called, and an admin
+                    # could exclude a seller and still see every listing
+                    # they had posted, in the main table, on every poll.
+                    data = _apply_seller_exclusion(data)
                     data = _annotate_states(data)
                 return JSONResponse(content=data)
         except Exception as exc:
@@ -1233,6 +1270,14 @@ def get_live_listings():
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, list):
+                    # Seller exclusion belongs HERE, not only on
+                    # /api/listings/workable. loadData() in the page below
+                    # fetches these /data routes, and nothing in the UI
+                    # calls workable at all — so the filter used to live
+                    # solely on the endpoint nobody called, and an admin
+                    # could exclude a seller and still see every listing
+                    # they had posted, in the main table, on every poll.
+                    data = _apply_seller_exclusion(data)
                     data = _annotate_states(data)
                 return JSONResponse(content=data)
         except Exception as exc:
@@ -1713,6 +1758,7 @@ async def dashboard(user=Depends(require_user)):
         .missing-note.insufficient_data { background: #efead9; color: #7a6a3a; }
         .missing-note.no_comparables { background: #efead9; color: #8c8672; }
         .missing-note.not_checked    { background: #eee9db; color: #8c8672; }
+        .missing-note.blocked_url    { background: #efead9; color: #8c8672; }
         .missing-note.source_gone    { background: #efead9; color: #8c8672; }
         .missing-note.fetch_failed   { background: #f6e2d4; color: #8c3222; }
         .missing-note.not_fetched    { background: #eee9db; color: #8c8672; }
@@ -2286,26 +2332,58 @@ function brandOf(l) {
 // presentational convenience for the dashboard — it never writes back to
 // `description`, and it is not wired into `drafting.py`'s outreach
 // messages, which have their own, separately validated content rules.
-const PHONE_REGEX = /(?:\\+?\\d{1,3}[-.\\s]?)?\\(?\\d{2,4}\\)?[-.\\s]?\\d{3,4}[-.\\s]?\\d{3,4}/g;
+//
+// STRICTNESS IS THE POINT. The first version of this matched loose digit
+// runs and was wrong on 4 of the 8 numbers it found across the 431 real
+// listings: it welded a ZIP code to the following line (ZIP 76135 then
+// a newline then 817-237, for a listing whose real number was
+// 817-237-6641), returned an
+// 8-digit stock number as a phone, and truncated 10-digit numbers to 9.
+// A rep dialling a number we invented is worse than a rep seeing no
+// number at all, so every rule below fails closed.
+//
+//   * Separators are space, dot and hyphen ONLY — the class excludes
+//     newlines, so a match can never span two lines and join a
+//     postcode to the number beneath it.
+//   * Exactly 10 digits, or 11 with a leading country code 1. Not
+//     "7 or more".
+//   * Must not sit inside a longer digit run: a digit either side
+//     disqualifies it, which is what kills the 8-digit stock numbers.
+//   * Must be structurally valid NANP — area code and exchange both
+//     start 2-9, neither is an N11 service code (911, 411, 211...),
+//     and the 555-01xx fictional range is rejected.
+const PHONE_CANDIDATE = /(?:\\+?1[ .\\-]?)?(?:\\(\\d{3}\\)|\\d{3})[ .\\-]?\\d{3}[ .\\-]?\\d{4}/g;
+
+function isValidNanp(digits) {
+    if (digits.length === 11 && digits[0] === '1') digits = digits.slice(1);
+    if (digits.length !== 10) return null;
+    const npa = digits.slice(0, 3);      // area code
+    const nxx = digits.slice(3, 6);      // exchange
+    const line = digits.slice(6);
+    if (npa[0] < '2' || nxx[0] < '2') return null;      // both start 2-9
+    if (npa.slice(1) === '11') return null;             // N11 service code
+    if (nxx.slice(1) === '11') return null;
+    if (nxx === '555' && line.slice(0, 2) === '01') return null;  // fictional
+    return digits;
+}
 
 function extractPhone(text) {
     if (!text) return null;
-    const matches = text.match(PHONE_REGEX);
-    if (!matches) return null;
-    // Prefer the match with the most digits — short digit runs ("2026",
-    // a model year; "200" from an engagement/measurement string) match
-    // the pattern too, so the longest digit run is the best guess at an
-    // actual phone number rather than an incidental number in the text.
-    let best = null;
-    let bestDigits = 0;
-    for (const m of matches) {
-        const digits = m.replace(/\\D/g, '').length;
-        if (digits >= 7 && digits > bestDigits) {
-            best = m.trim();
-            bestDigits = digits;
-        }
+    PHONE_CANDIDATE.lastIndex = 0;
+    let m;
+    while ((m = PHONE_CANDIDATE.exec(text)) !== null) {
+        const before = m.index > 0 ? text[m.index - 1] : '';
+        const after = text[m.index + m[0].length] || '';
+        // Adjacent digits mean we have grabbed the middle of a longer
+        // number (a VIN, a stock number, a ZIP run). Not a phone.
+        if (/\\d/.test(before) || /\\d/.test(after)) continue;
+        const digits = isValidNanp(m[0].replace(/\\D/g, ''));
+        if (!digits) continue;
+        // One canonical display form, so the column does not show four
+        // different punctuations of the same thing.
+        return '(' + digits.slice(0, 3) + ') ' + digits.slice(3, 6) + '-' + digits.slice(6);
     }
-    return best;
+    return null;
 }
 
 // ----- toast notifications -----
@@ -2640,6 +2718,7 @@ const VALUATION_LABELS = {
 
 // Same idea for photos.
 const IMAGE_LABELS = {
+    blocked_url:  'PHOTO BLOCKED',
     source_gone:  'PHOTO EXPIRED',
     fetch_failed: 'PHOTO FAILED',
     not_an_image: 'BAD PHOTO',

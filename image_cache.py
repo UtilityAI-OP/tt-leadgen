@@ -37,8 +37,10 @@ persists it, and the UI renders the distinction between "we never tried",
 say why; see dashboard.py's image cell.
 """
 import hashlib
+import ipaddress
 import os
 import re
+import socket
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -123,6 +125,78 @@ def _existing_id(key: str) -> Optional[str]:
     return None
 
 
+# --- SSRF GUARD -------------------------------------------------------
+#
+# fetch_and_store copies bytes from a URL that came out of a scraper, so
+# the host is attacker-influenceable: a listing can carry any image_url
+# its poster likes. Without a guard this function is a request forgery
+# primitive pointed at whatever network the task happens to sit in — on
+# ECS that includes the instance metadata endpoint at 169.254.169.254
+# and the whole of the VPC's RFC1918 space.
+#
+# Three rules, all enforced before a socket is opened:
+#   1. https only. No http (cleartext, and the usual way an internal
+#      service is reached), no file://, no gopher://, no data:.
+#   2. The host must resolve to a public address. Every A/AAAA record is
+#      checked, not just the first, because a hostname can resolve to a
+#      public and a private address at once.
+#   3. Redirects are NOT followed. A permitted public host that 302s to
+#      169.254.169.254 would otherwise walk straight through rules 1
+#      and 2, which are applied to the original URL only.
+#
+# If redirects are ever enabled, resolve and re-validate EVERY hop —
+# checking only the final URL is the same bug one step later.
+ALLOWED_SCHEMES = frozenset({"https"})
+
+BLOCKED_URL = "blocked_url"  # scheme/host refused by the guard
+
+
+def _is_public_ip(raw: str) -> bool:
+    """True only for a global-scope address.
+
+    ip_address() classifies loopback, link-local (169.254.0.0/16, which
+    is where cloud metadata lives), the RFC1918 private ranges, CGNAT,
+    multicast and the reserved blocks. `is_global` is the inverse of all
+    of them, so this needs no hand-written range list to fall behind.
+    """
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        # ::ffff:169.254.169.254 is the metadata endpoint wearing a hat.
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def is_fetchable(url: str) -> bool:
+    """Is this URL safe to fetch — right scheme, public host?
+
+    Returns False rather than raising: a listing with a hostile or
+    malformed image URL is a photo we skip, not a scan we abort.
+    """
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443,
+                                   proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return False
+    if not infos:
+        return False
+    # EVERY resolved address must be public. A name that returns one
+    # public and one private address is a DNS-rebinding shape, and the
+    # connection could take either.
+    return all(_is_public_ip(info[4][0]) for info in infos)
+
+
 def fetch_and_store(url: str) -> Tuple[Optional[str], str]:
     """Copy one image to our storage. Returns (cache_id, status).
 
@@ -132,6 +206,8 @@ def fetch_and_store(url: str) -> Tuple[Optional[str], str]:
     """
     if not url:
         return None, NO_SOURCE
+    if not is_fetchable(url):
+        return None, BLOCKED_URL
 
     key = cache_key(url)
     existing = _existing_id(key)
@@ -140,13 +216,24 @@ def fetch_and_store(url: str) -> Tuple[Optional[str], str]:
 
     _ensure_dir()
     try:
-        resp = requests.get(url, timeout=FETCH_TIMEOUT, stream=True)
+        # allow_redirects=False is load-bearing, not a default being
+        # restated: see the SSRF guard note above.
+        resp = requests.get(url, timeout=FETCH_TIMEOUT, stream=True,
+                            allow_redirects=False)
     except requests.RequestException:
         return None, FETCH_FAILED
 
     # An expired signature comes back as 403 or 410 from fbcdn; a removed
     # photo as 404. All three mean the same thing operationally: the
     # source no longer has it, and retrying will not help.
+    # With allow_redirects=False a 3xx arrives here as a "successful"
+    # response with no body. Treat it as blocked rather than letting it
+    # fall through to the content-type check: the redirect target was
+    # never validated, and following it is exactly what the guard
+    # exists to prevent.
+    if 300 <= resp.status_code < 400:
+        resp.close()
+        return None, BLOCKED_URL
     if resp.status_code in (403, 404, 410):
         resp.close()
         return None, SOURCE_GONE
@@ -261,7 +348,8 @@ def listing_image_state(listing: Dict) -> Dict:
     if stored_status == NO_SOURCE or not urls:
         return {"state": NO_SOURCE, "ids": [],
                 "message": "This listing was posted without photos."}
-    if stored_status in (SOURCE_GONE, FETCH_FAILED, NOT_AN_IMAGE):
+    if stored_status in (SOURCE_GONE, FETCH_FAILED, NOT_AN_IMAGE,
+                         BLOCKED_URL):
         return {"state": stored_status, "ids": [],
                 "message": {
                     SOURCE_GONE: "Photo expired at the source before it "
@@ -270,6 +358,8 @@ def listing_image_state(listing: Dict) -> Dict:
                                   "retry on the next scan.",
                     NOT_AN_IMAGE: "The source returned something that was "
                                   "not an image.",
+                    BLOCKED_URL: "Photo URL was refused for safety — it "
+                                 "was not a public https address.",
                 }[stored_status]}
 
     # No status recorded at all: stored before photo copying existed.
